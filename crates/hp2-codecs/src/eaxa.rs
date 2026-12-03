@@ -165,10 +165,15 @@ impl Decoder {
             let block_samples = self.samples_remaining.min(28);
             for index in 0..block_samples {
                 let packed = block[1 + (index / 2) as usize];
+                // High nibble first, as in vgmstream `decode_ea_xa_v2`. The
+                // original port read the low nibble first, which swapped every
+                // pair of residuals: retail dialogue then overflowed and was
+                // clamped (2068 clipped samples over 150 AllDialog lines, 0 in
+                // this order), heard as crackle on loud lines.
                 let unsigned_nibble = (if index & 1 != 0 {
-                    packed >> 4
-                } else {
                     packed & 15
+                } else {
+                    packed >> 4
                 }) as i32;
                 let signed_nibble = if unsigned_nibble >= 8 {
                     unsigned_nibble - 16
@@ -333,5 +338,22 @@ mod tests {
         }
         // accumulator = 0*256 + 240*1000 + 0*(-1000) = 240000; /256 = 937
         assert_eq!(out[0], 937);
+    }
+
+    #[test]
+    fn high_nibble_decodes_first() {
+        // Predictor 0, range 12: each sample is its signed nibble. Byte 0x1F
+        // holds +1 (high) and -1 (low); EA-XA emits the high nibble first.
+        let mut block = [0u8; 15];
+        block[0] = 0x0C;
+        block[1] = 0x1F;
+        block[2] = 0x72;
+        let mut decoder = Decoder::new();
+        let mut out = [0i16; 4];
+        unsafe {
+            assert!(decoder.feed(block.as_ptr(), 15, 4));
+            assert_eq!(decoder.decode(out.as_mut_ptr(), 4), 4);
+        }
+        assert_eq!(out, [1, -1, 7, 2]);
     }
 }
