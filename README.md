@@ -10,6 +10,10 @@ controls, gamepad support and a setup screen for phones.
 textures, music, icons or other game data. You import your installed copy once and copy the
 result to the phone (see below). Prebuilt APKs are not provided.
 
+| Gameplay with touch controls | In-game folio (pause menu) |
+|---|---|
+| ![Harry casting in a dungeon room, with the on-screen stick, cast, jump, map, potion and pause buttons](Screenshots/Screenshot1.jpg) | ![The folio menu over the paused game on a wide phone screen](Screenshots/Screenshot2.jpg) |
+
 ## Status
 
 Tested on one phone (Android 17, Snapdragon/Adreno 750, Vulkan 1.3) with a USB gamepad.
