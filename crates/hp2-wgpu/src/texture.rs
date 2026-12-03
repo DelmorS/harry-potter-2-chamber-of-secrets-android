@@ -528,7 +528,11 @@ impl TextureCache {
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
         {
-            return None;
+            // Mobile GPUs (Adreno, Mali) have no BC support: decode the top
+            // level on the CPU and take the RGBA8 path (which builds its own
+            // mip chain when mipmaps are enabled).
+            let rgba = decode_bc1_rgba8(width, height, mips[0].data)?;
+            return Some(self.upload_rgba8(created, cache_id, width, height, &rgba, options));
         }
         let format = if srgb {
             wgpu::TextureFormat::Bc1RgbaUnormSrgb
@@ -559,6 +563,61 @@ impl TextureCache {
                 .expect("just inserted this cache_id above"),
         )
     }
+}
+
+/// Decodes BC1/DXT1 blocks (`data` is the top mip) to tightly packed RGBA8.
+/// Returns `None` when `data` is shorter than the 4x4-block-rounded size.
+pub(crate) fn decode_bc1_rgba8(width: u32, height: u32, data: &[u8]) -> Option<Vec<u8>> {
+    let (w, h) = (width as usize, height as usize);
+    let (blocks_x, blocks_y) = (w.div_ceil(4), h.div_ceil(4));
+    if data.len() < blocks_x * blocks_y * 8 {
+        return None;
+    }
+    let expand = |c: u16| -> [u8; 3] {
+        let (r, g, b) = ((c >> 11) & 31, (c >> 5) & 63, c & 31);
+        [
+            ((r << 3) | (r >> 2)) as u8,
+            ((g << 2) | (g >> 4)) as u8,
+            ((b << 3) | (b >> 2)) as u8,
+        ]
+    };
+    let mut out = vec![0u8; w * h * 4];
+    for by in 0..blocks_y {
+        for bx in 0..blocks_x {
+            let block = &data[(by * blocks_x + bx) * 8..][..8];
+            let c0 = u16::from_le_bytes([block[0], block[1]]);
+            let c1 = u16::from_le_bytes([block[2], block[3]]);
+            let (a, b) = (expand(c0), expand(c1));
+            let mut palette = [[0u8; 4]; 4];
+            palette[0] = [a[0], a[1], a[2], 255];
+            palette[1] = [b[0], b[1], b[2], 255];
+            if c0 > c1 {
+                for i in 0..3 {
+                    palette[2][i] = ((2 * a[i] as u16 + b[i] as u16) / 3) as u8;
+                    palette[3][i] = ((a[i] as u16 + 2 * b[i] as u16) / 3) as u8;
+                }
+                palette[2][3] = 255;
+                palette[3][3] = 255;
+            } else {
+                for i in 0..3 {
+                    palette[2][i] = ((a[i] as u16 + b[i] as u16) / 2) as u8;
+                }
+                palette[2][3] = 255;
+                // palette[3] stays transparent black.
+            }
+            let indices = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+            for py in 0..4 {
+                for px in 0..4 {
+                    let (x, y) = (bx * 4 + px, by * 4 + py);
+                    if x < w && y < h {
+                        let index = ((indices >> (2 * (py * 4 + px))) & 3) as usize;
+                        out[(y * w + x) * 4..][..4].copy_from_slice(&palette[index]);
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Per-upload options for `TextureCache::upload_rgba8`/

@@ -1,0 +1,18 @@
+<resources>
+    <string name="setup_title">Настройка Harry Potter 2</string>
+    <string name="setup_data_found">1. Файлы игры найдены: %1$s ✓</string>
+    <string name="setup_data_missing">1. Файлы игры не найдены. Скопируйте по кабелю импортированную папку Retail (в ней Maps, Music, Sounds, System, Textures) в\n%1$s/Retail\nили в\n%2$s/Retail</string>
+    <string name="setup_recheck">Проверить снова</string>
+    <string name="setup_access">2. Разрешите игре сохранять файлы вне своей папки («Доступ ко всем файлам»).</string>
+    <string name="setup_access_done">2. Доступ к файлам выдан ✓</string>
+    <string name="setup_grant">Выдать доступ к файлам</string>
+    <string name="setup_saves">3. Выберите папку для сохранений, настроек и логов (внутри появятся User и Logs).</string>
+    <string name="setup_saves_chosen">3. Сохранения и логи: %1$s ✓</string>
+    <string name="setup_pick">Выбрать папку</string>
+    <string name="setup_pick_other">Выбрать другую папку</string>
+    <string name="setup_play">Играть</string>
+    <string name="setup_bad_location">Это место не подходит. Выберите папку во внутренней памяти или на SD-карте.</string>
+    <string name="setup_no_picker">На этом телефоне нет системного окна выбора папки.</string>
+    <string name="shortcut_choose_short">Настройка</string>
+    <string name="shortcut_choose_long">Настройка игры</string>
+</resources>

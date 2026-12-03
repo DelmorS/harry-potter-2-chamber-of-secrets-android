@@ -121,6 +121,12 @@ fn extra_options() -> Vec<ExtraOption> {
             set: |a, v| display::set_hud_scale_percent(a, v),
         },
         ExtraOption {
+            caption: "UI margin",
+            kind: ExtraKind::Range { min: hp2_platform::safe_area::MIN_PERCENT, max: hp2_platform::safe_area::MAX_PERCENT, step: 1., unit: "%" },
+            get: display::ui_margin_percent,
+            set: |a, v| display::set_ui_margin_percent(a, v),
+        },
+        ExtraOption {
             caption: "Fullscreen style",
             kind: ExtraKind::Choice(display::FullscreenMode::ALL.iter().map(|m| m.caption().to_owned()).collect()),
             get: |a| display::fullscreen_mode(a).index() as f32,

@@ -259,12 +259,53 @@ impl ArchiveMapping for SaveMapping<'_> {
     }
     fn visit_object(&self, object_slot: *mut *mut UObject) -> RuntimeResult<()> {
         if object_slot.is_null() { return Err(save_error("Null package object reference")); }
-        self.traverse(unsafe { ptr::read_unaligned(object_slot) })
+        let object = unsafe { ptr::read_unaligned(object_slot) };
+        if !object.is_null() && !self.access.contains_object(object) {
+            // A reference to an object that no longer exists (its memory was freed or reused).
+            // Following it reads garbage; the game would have seen None after a clean destroy,
+            // so report who holds it and clear it the way garbage collection clears references.
+            report_dangling(self.access, object_slot, object);
+            unsafe { ptr::write_unaligned(object_slot, ptr::null_mut()) };
+            return Ok(());
+        }
+        self.traverse(object)
     }
     fn visit_name(&self, name_index: i32) -> RuntimeResult<()> {
         if self.mode == TagTraversal::Imports { tag_name(self.access, self.linker, name_index, self.name_context)?; }
         Ok(())
     }
+}
+
+thread_local! {
+    /// The object whose references are being tagged, for `report_dangling`.
+    static TAGGING: std::cell::Cell<*mut UObject> = const { std::cell::Cell::new(ptr::null_mut()) };
+}
+
+/// Logs a dangling object reference found while tagging a save: holder, property and value.
+fn report_dangling(access: CoreAccess<'_>, slot: *mut *mut UObject, object: *mut UObject) {
+    let holder = TAGGING.with(std::cell::Cell::get);
+    let text = |units: RuntimeResult<Vec<u32>>| units.map(|v| v.iter().filter_map(|&c| char::from_u32(c)).take_while(|&c| c != '\0').collect::<String>()).unwrap_or_default();
+    let holder_name = if access.contains_object(holder) { text(unsafe { crate::core_lifetime::object_full_name(access, holder) }) } else { "?".into() };
+    let offset = (slot as isize).wrapping_sub(holder as isize);
+    let mut property = String::from("(not a direct field)");
+    if access.contains_object(holder) {
+        // The property whose storage holds the slot, searched along the class chain.
+        let mut structure = unsafe { (*holder).class }.cast::<hp2_abi::engine::generated::UStruct>();
+        'search: while !structure.is_null() {
+            let mut field = unsafe { (*structure).children }.cast::<hp2_abi::engine::generated::UProperty>();
+            while !field.is_null() {
+                let (start, size) = unsafe { (ptr::addr_of!((*field).offset).read_unaligned() as isize, (ptr::addr_of!((*field).element_size).read_unaligned() * ptr::addr_of!((*field).array_dim).read_unaligned()) as isize) };
+                if access.contains_object(field) && size > 0 && (start..start + size).contains(&offset) {
+                    property = text(unsafe { crate::core_lifetime::object_full_name(access, field.cast()) });
+                    break 'search;
+                }
+                field = unsafe { (*field.cast::<hp2_abi::engine::generated::UField>()).next }.cast();
+            }
+            structure = unsafe { (*structure.cast::<hp2_abi::engine::generated::UField>()).super_field }.cast();
+        }
+    }
+    let message = format!("HP2_SAVE_DANGLING {object:p} held by {holder_name} at +{offset} {property}; cleared");
+    eprintln!("{message}");
 }
 
 unsafe fn tag_export(access: CoreAccess<'_>, linker: *mut OwnedLinkerSave, object: *mut UObject, map: &SaveMapping<'_>) -> RuntimeResult<()> {
@@ -279,7 +320,10 @@ unsafe fn tag_export(access: CoreAccess<'_>, linker: *mut OwnedLinkerSave, objec
     let outer = unsafe { (*object).outer.cast::<UObject>() };
     map.traverse(class)?;
     map.traverse(outer)?;
-    unsafe { access.serialize_object(object, &archive) }
+    let parent = TAGGING.with(|t| t.replace(object));
+    let result = unsafe { access.serialize_object(object, &archive) };
+    TAGGING.with(|t| t.set(parent));
+    result
 }
 
 unsafe fn tag_import(access: CoreAccess<'_>, linker: *mut OwnedLinkerSave, object: *mut UObject, map: &SaveMapping<'_>) -> RuntimeResult<()> {

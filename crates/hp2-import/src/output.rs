@@ -189,7 +189,11 @@ fn walk_output(output: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
             let path = entry.path();
             let relative = lexically_relative(output, &path)
                 .ok_or_else(|| fail(format!("cannot inspect output {}", display(&path))))?;
-            let relative_str = utf8(&relative)?;
+            let relative_str = if cfg!(windows) {
+                utf8(&relative)?.replace('\\', "/")
+            } else {
+                utf8(&relative)?
+            };
             let entry_meta = entry.metadata().map_err(|e| {
                 fail(format!(
                     "cannot stat output {}: {}",
@@ -302,7 +306,11 @@ pub fn validate_output(output: &Path, assets: &[Asset], manifest: &str) -> Resul
             .expect("key presence already checked by the missing/extra pass above");
         let relative = lexically_relative(output, path)
             .ok_or_else(|| fail(format!("cannot inspect output {}", display(path))))?;
-        let relative_str = utf8(&relative)?;
+        let relative_str = if cfg!(windows) {
+            utf8(&relative)?.replace('\\', "/")
+        } else {
+            utf8(&relative)?
+        };
         if relative_str != expected_rel {
             return Err(fail(format!(
                 "{description} has incorrect canonical case: {relative_str}, expected {expected_rel}"

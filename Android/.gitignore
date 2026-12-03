@@ -1,0 +1,6 @@
+jniLibs/
+build/
+.gradle/
+local.properties
+# Launcher icon generated from the retail Game.ico by Build/make_android_icon.py (game artwork)
+app/src/main/res/drawable-*dpi/

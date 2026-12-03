@@ -320,6 +320,13 @@ fn try_create_device_once(
         ..Default::default()
     }))
     .ok()?;
+    // Surface errors that no error scope caught (they were silently dropped).
+    device.on_uncaptured_error(std::sync::Arc::new(|error: wgpu::Error| {
+        eprintln!("HP2_WGPU_ERROR {error}");
+    }));
+    device.set_device_lost_callback(|reason, message| {
+        eprintln!("HP2_WGPU_DEVICE_LOST {reason:?}: {message}");
+    });
     Some(CreatedDevice {
         surface,
         device,
@@ -642,6 +649,30 @@ enum BatchPayload {
     },
 }
 
+impl BatchPayload {
+    /// Whether drawing this payload samples the texture cached under `cache_id`.
+    fn uses_texture(&self, cache_id: u64) -> bool {
+        match self {
+            Self::Lines(_) | Self::Points(_) => false,
+            Self::Tiles { cache_id: id, .. } | Self::Triangles { cache_id: id, .. } => *id == cache_id,
+            Self::Complex { diffuse_cache_id, light_map_cache_id, fog_map_cache_id, .. } => {
+                *diffuse_cache_id == cache_id || *light_map_cache_id == Some(cache_id) || *fog_map_cache_id == Some(cache_id)
+            }
+        }
+    }
+
+    fn textures(&self) -> impl Iterator<Item = u64> {
+        let ids: [Option<u64>; 3] = match self {
+            Self::Lines(_) | Self::Points(_) => [None; 3],
+            Self::Tiles { cache_id, .. } | Self::Triangles { cache_id, .. } => [Some(*cache_id), None, None],
+            Self::Complex { diffuse_cache_id, light_map_cache_id, fog_map_cache_id, .. } => {
+                [Some(*diffuse_cache_id), *light_map_cache_id, *fog_map_cache_id]
+            }
+        };
+        ids.into_iter().flatten()
+    }
+}
+
 struct Batch {
     segment: usize,
     /// Blend/color-mask/depth state every draw in this batch shares
@@ -673,7 +704,17 @@ pub struct RenderLoop {
     /// triggers a real `surface.configure` on the next `lock_frame`
     /// call instead of being silently ignored until the next resize.
     configured_present_mode: Option<wgpu::PresentMode>,
+    /// The present mode `configure_surface` was last asked for. While the size and this
+    /// request are unchanged the surface is left alone without querying its capabilities
+    /// (a driver round trip that cost ~5% of a frame on Android).
+    requested_present_mode: Option<wgpu::PresentMode>,
     in_progress: Option<InProgressFrame>,
+    /// Textures sampled by commands already recorded into the frame's encoder but not yet
+    /// submitted (`clear_z` records batches without a submit). A `write_texture` lands before
+    /// the next submit, so re-uploading one of these must submit first.
+    encoded_textures: std::collections::HashSet<u64>,
+    /// Texture bind groups reused across frames (`draw::TextureBindCache`).
+    texture_binds: std::sync::Mutex<draw::TextureBindCache>,
     counts: FrameCounts,
     /// One real GPU buffer per `set_scene_node` call since the last
     /// `lock_frame`/`begin_offscreen_frame` -- the real per-segment
@@ -968,10 +1009,13 @@ impl RenderLoop {
         Self {
             configured_size: None,
             configured_present_mode: None,
+            requested_present_mode: None,
             in_progress: None,
             counts: FrameCounts::default(),
             frame_uniforms_segments: Vec::new(),
             batches: Vec::new(),
+            encoded_textures: std::collections::HashSet::new(),
+            texture_binds: std::sync::Mutex::new(draw::TextureBindCache::default()),
             line_pipelines: PipelineCache::new(),
             tile_pipelines: PipelineCache::new(),
             point_pipelines: PipelineCache::new(),
@@ -2070,14 +2114,16 @@ impl RenderLoop {
     /// `queue_*` method already bails on `self.in_progress.is_none()`)
     /// or nothing is actually queued (`self.batches.is_empty()`).
     fn flush_pending_batches(&mut self, created: &CreatedDevice) {
-        if self.batches.is_empty() {
+        if self.batches.is_empty() && self.encoded_textures.is_empty() {
             return;
         }
         let Some(mut frame) = self.in_progress.take() else {
             return;
         };
         let batches = std::mem::take(&mut self.batches);
-        dispatch_batches(created, self, &mut frame, batches);
+        if !batches.is_empty() {
+            dispatch_batches(created, self, &mut frame, batches);
+        }
         let fresh_encoder =
             created
                 .device
@@ -2088,7 +2134,21 @@ impl RenderLoop {
         created
             .queue
             .submit(std::iter::once(finished_encoder.finish()));
+        self.encoded_textures.clear();
         self.in_progress = Some(frame);
+    }
+
+    /// Re-uploading a resident texture writes it in place (`queue.write_texture`, applied before
+    /// the next submit). Only draws already queued or recorded this frame that sample it would
+    /// see the new pixels too early, so only then submit them first. Flushing on every re-upload
+    /// split each frame into one render pass per dynamic lightmap or procedural texture.
+    fn flush_before_rewrite(&mut self, created: &CreatedDevice, cache_id: u64) {
+        if self.texture_cache.get(cache_id).is_none() {
+            return;
+        }
+        if self.encoded_textures.contains(&cache_id) || self.batches.iter().any(|batch| batch.payload.uses_texture(cache_id)) {
+            self.flush_pending_batches(created);
+        }
     }
 
     /// Drops the per-device texture cache at the renderer's explicit flush
@@ -2122,9 +2182,7 @@ impl RenderLoop {
         rgba8_bytes: &[u8],
         options: texture::TextureOptions,
     ) {
-        if self.texture_cache.get(cache_id).is_some() {
-            self.flush_pending_batches(created);
-        }
+        self.flush_before_rewrite(created, cache_id);
         self.texture_cache
             .upload_rgba8(created, cache_id, width, height, rgba8_bytes, options);
     }
@@ -2158,9 +2216,7 @@ impl RenderLoop {
         mips: &[texture::CompressedMipLevel<'_>],
         options: texture::TextureOptions,
     ) -> bool {
-        if self.texture_cache.get(cache_id).is_some() {
-            self.flush_pending_batches(created);
-        }
+        self.flush_before_rewrite(created, cache_id);
         self.texture_cache
             .upload_compressed(created, cache_id, width, height, mips, options)
             .is_some()
@@ -2573,11 +2629,19 @@ pub fn configure_surface(
     let Some(surface) = created.surface.as_ref() else {
         return Err(SurfaceConfigureError::NoSurface);
     };
+    if loop_state.configured_size == Some((width, height))
+        && loop_state.configured_present_mode.is_some()
+        && loop_state.requested_present_mode == Some(present_mode)
+    {
+        return Ok(());
+    }
+    let requested = present_mode;
     let capabilities = surface.get_capabilities(&created.adapter);
     let present_mode = resolve_present_mode(present_mode, &capabilities.present_modes);
     if loop_state.configured_size == Some((width, height))
         && loop_state.configured_present_mode == Some(present_mode)
     {
+        loop_state.requested_present_mode = Some(requested);
         return Ok(());
     }
     let Some(mut config) = surface.get_default_config(&created.adapter, width, height) else {
@@ -2602,9 +2666,11 @@ pub fn configure_surface(
     {
         config.usage |= wgpu::TextureUsages::COPY_SRC;
     }
+    if std::env::var_os("HP2_WGPU_DEBUG").is_some() { eprintln!("HP2_WGPU_CONFIGURE {}x{} mode={:?} format={:?}", config.width, config.height, config.present_mode, config.format); }
     surface.configure(&created.device, &config);
     loop_state.configured_size = Some((width, height));
     loop_state.configured_present_mode = Some(present_mode);
+    loop_state.requested_present_mode = Some(requested);
     Ok(())
 }
 fn configure_surface_checked(created: &CreatedDevice, renderer: &mut RenderLoop, width: u32, height: u32, mode: wgpu::PresentMode) -> Result<(), String> {
@@ -2686,6 +2752,28 @@ pub fn aspect_fit(width: u32, height: u32, logical_width: u32, logical_height: u
     ((width as f32 - w) * 0.5, (height as f32 - h) * 0.5, w, h)
 }
 
+/// Swap the presentation surface for one built on a new native window
+/// (Android destroys its `ANativeWindow` when the app is backgrounded; the
+/// old surface then reports `ERROR_SURFACE_LOST_KHR` forever). Any frame
+/// still holding a texture of the old surface is dropped first, and the
+/// next `lock_frame` reconfigures the new surface.
+pub fn replace_surface(
+    created: &mut CreatedDevice,
+    loop_state: &mut RenderLoop,
+    make: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError>,
+) -> Result<(), String> {
+    loop_state.in_progress = None;
+    created.surface = None;
+    loop_state.configured_size = None;
+    loop_state.configured_present_mode = None;
+    let surface = make(&created.instance).map_err(|error| format!("surface recreation failed: {error}"))?;
+    if surface.get_capabilities(&created.adapter).formats.is_empty() {
+        return Err("recreated surface is incompatible with the adapter".into());
+    }
+    created.surface = Some(surface);
+    Ok(())
+}
+
 pub fn lock_frame(
     created: &CreatedDevice,
     loop_state: &mut RenderLoop,
@@ -2700,6 +2788,12 @@ pub fn lock_frame(
     // so a stale leftover from a frame whose own unlock_frame was
     // never reached (e.g. a skipped Unlock) must never leak into the
     // next one.
+    // A frame whose Unlock never ran (e.g. a level switch mid-frame) still owns its
+    // swapchain image. Release it before acquiring the next one; otherwise a small
+    // swapchain (Android) never frees an image and every later acquire times out.
+    if loop_state.in_progress.take().is_some() && std::env::var_os("HP2_WGPU_DEBUG").is_some() {
+        eprintln!("HP2_WGPU_STALE_FRAME dropped");
+    }
     loop_state.frame_uniforms_segments.clear();
     loop_state.batches.clear();
     // XOpenGL reuses the last SetSceneNode projection for 2D draws in frames
@@ -2722,10 +2816,16 @@ pub fn lock_frame(
     }
     #[cfg(target_os = "macos")]
     macos::flush_pending_layer_changes();
-    let (texture, is_suboptimal) = match surface.get_current_texture() {
+    let acquire_start = std::time::Instant::now();
+    let acquired = surface.get_current_texture();
+    PHASE_ACQUIRE_NS.fetch_add(acquire_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    let (texture, is_suboptimal) = match acquired {
         wgpu::CurrentSurfaceTexture::Success(texture) => (texture, false),
         wgpu::CurrentSurfaceTexture::Suboptimal(texture) => (texture, true),
         wgpu::CurrentSurfaceTexture::Timeout => {
+            if std::env::var_os("HP2_WGPU_DEBUG").is_some() && loop_state.counts.other_failure % 120 == 0 {
+                eprintln!("HP2_WGPU_TIMEOUT configured={:?} request={}x{} mode={:?} failures={}", loop_state.configured_size, width, height, loop_state.configured_present_mode, loop_state.counts.other_failure);
+            }
             loop_state.counts.other_failure += 1;
             return FrameOutcome::Timeout;
         }
@@ -3070,6 +3170,9 @@ fn dispatch_batches(
     // Track even mid-frame flushes (for example, texture reuploads). The
     // world-scale fallback must see earlier UI after its batches are gone.
     frame.color_drawn |= batches.iter().any(|batch| batch.state.color_write);
+    for batch in &batches {
+        loop_state.encoded_textures.extend(batch.payload.textures());
+    }
     // Every (kind, format, RenderState) a batch uses needs its own
     // pipeline (RenderLoop::line_pipelines' own doc).
     let format = frame.color_format;
@@ -3445,7 +3548,8 @@ fn dispatch_batches(
             }
         }
     }
-    arena.submit(&created.device, &created.queue, &mut frame.encoder, &frame.view, depth_target);
+    let mut binds = loop_state.texture_binds.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    arena.submit_cached(&created.device, &created.queue, &mut frame.encoder, &frame.view, depth_target, &mut binds);
 }
 
 /// Replaces the per-frame-end half of `UWgpuRenderDevice::Unlock`.
@@ -3502,12 +3606,30 @@ fn dispatch_batches(
 /// surface). Pending queue writes still need a submission: uploads and scene
 /// uniforms are produced even on skipped frames, and otherwise their staging
 /// resources accumulate until a later successful render submission.
+/// Wall time (ns, summed) spent waiting in `get_current_texture` and in `unlock_frame`
+/// (batch encode, submit, present); read and reset by `HP2_FRAME_TIMING`.
+pub static PHASE_ACQUIRE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PHASE_UNLOCK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn unlock_frame(created: &CreatedDevice, loop_state: &mut RenderLoop, present: bool) -> bool {
+    let start = std::time::Instant::now();
+    let result = unlock_frame_inner(created, loop_state, present);
+    PHASE_UNLOCK_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    result
+}
+
+fn unlock_frame_inner(created: &CreatedDevice, loop_state: &mut RenderLoop, present: bool) -> bool {
+    loop_state.texture_binds.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner()).end_frame();
     let Some(mut frame) = loop_state.in_progress.take() else {
         created.queue.submit([]);
         return false;
     };
     loop_state.world_scale_state.finish_frame();
+    // Android's Vulkan swapchain has a handful of images and wgpu cannot release an
+    // acquired-but-unpresented one, so a Blit=0 frame (loading screens, hit tests)
+    // would leak an image until every later acquire times out. Present such frames too.
+    let present_surface = present
+        || (cfg!(target_os = "android") && matches!(frame.presentable, FramePresentable::Surface(_)));
     // Owned locally (not borrowed from loop_state) specifically so
     // the loop below can freely take immutable borrows of loop_
     // state's other fields (frame_uniforms_segments, texture_cache,
@@ -3519,14 +3641,15 @@ pub fn unlock_frame(created: &CreatedDevice, loop_state: &mut RenderLoop, presen
     dispatch_batches(created, loop_state, &mut frame, batches);
     // Blit only, like XOpenGL's `if (Blit)` around PostProcess_Prog
     // (XOpenGL.cpp:2802-2825): a Blit=0 frame never reaches the output.
-    if present && let Some(output) = frame.output.take() {
+    if present_surface && let Some(output) = frame.output.take() {
         loop_state.record_post_process(created, &mut frame, &output);
     }
     created
         .queue
         .submit(std::iter::once(frame.encoder.finish()));
+    loop_state.encoded_textures.clear();
     match frame.presentable {
-        FramePresentable::Surface(texture) if present => {
+        FramePresentable::Surface(texture) if present_surface => {
             // XOpenGL.cpp:2829-2831: capture runs after the frame is fully
             // rendered and immediately before the swap -- here, after the
             // submit above and before present.

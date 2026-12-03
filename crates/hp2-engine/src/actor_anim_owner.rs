@@ -389,3 +389,50 @@ pub(crate) unsafe fn bone_transform(access: CoreAccess<'_>, actor: *mut AActor, 
     let status = unsafe { actor_anim::bone_transform(actor.cast(), (*actor).mesh, (&name as *const FName).cast_mut().cast(), kind, out, &services) };
     take_error(&mut context, status)
 }
+
+/// Re-attaches auxiliary animation channels to their owners after a saved level is loaded.
+///
+/// Persistent (package) serialization skips `AActor.AuxAnims` (`property_archive`, as the
+/// retail archive does), while the channel actors themselves are saved with their `Owner`,
+/// `Mesh`, `AnimBone` and animation state. Without this pass a loaded owner has an empty
+/// `AuxAnims`: the channels keep ticking (their scripts see `AnimFrame` advance) but the
+/// owner's skeleton never blends them, e.g. the Whomping Willow roots stop moving while
+/// their dust effects still fire. Channels are appended in level actor order, which is
+/// their spawn order; `SkelAnim` is transient and is copied from the owner as
+/// `CreateAnimChannel` does.
+///
+/// # Safety
+/// `level` and its actors are live canonical records owned by `access`.
+pub(crate) unsafe fn relink_loaded_channels(access: CoreAccess<'_>, level: *mut ULevel) -> RuntimeResult<()> {
+    let count = unsafe { crate::level_owner::actor_count(level)? };
+    for index in 0..count {
+        let channel = unsafe { crate::level_owner::actor_at(level, index) };
+        if channel.is_null() || !unsafe { crate::actor_physics_owner::is_a_named(access, channel.cast(), "AnimChannel")? } {
+            continue;
+        }
+        let owner = unsafe { ptr::addr_of!((*channel).owner).read_unaligned() }.cast::<AActor>();
+        if owner.is_null() || owner == channel {
+            continue;
+        }
+        let aux = unsafe { ptr::addr_of!((*owner).aux_anims).read_unaligned() };
+        if aux.num < 0 || (aux.num > 0 && aux.data.is_null()) {
+            return Err(RuntimeError::new("Invalid Actor auxiliary animation array"));
+        }
+        let linked = (0..aux.num as usize)
+            .any(|k| unsafe { aux.data.cast::<*mut AActor>().add(k).read_unaligned() } == channel);
+        if linked {
+            continue;
+        }
+        let slots = unsafe { actor_array_slots(owner) };
+        unsafe { hp2_core::array_storage::insert(slots, aux.num, 1, size_of::<*mut AActor>() as i32, ARRAY_TAG.as_ptr().cast(), hp2_core::array_storage::system_allocator()) }
+            .map_err(|_| RuntimeError::new("Unable to relink auxiliary animation channel"))?;
+        unsafe {
+            (*owner).aux_anims.data.cast::<*mut AActor>().add(aux.num as usize).write_unaligned(channel);
+            if ptr::addr_of!((*channel).skel_anim).read_unaligned().is_null() {
+                let skel = ptr::addr_of!((*owner).skel_anim).read_unaligned();
+                ptr::addr_of_mut!((*channel).skel_anim).write_unaligned(skel);
+            }
+        }
+    }
+    Ok(())
+}

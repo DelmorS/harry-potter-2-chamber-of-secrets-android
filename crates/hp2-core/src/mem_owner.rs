@@ -47,7 +47,29 @@ impl MemStackOwner {
     /// This owner remains stable until all corresponding marks are popped. Calls are on
     /// the owner thread, and no live Rust reference aliases the writable allocated bytes.
     /// The allocation is invalidated by the enclosing mark's pop or arena destruction.
+    #[inline]
     pub unsafe fn push_bytes(&self, alloc_size: i32, alignment: i32) -> RuntimeResult<*mut u8> {
+        // Fast path: the request fits the current chunk (nearly every span/scene allocation).
+        // Same arithmetic and result as `push_bytes_with_pool`'s first branch, whose checks
+        // all hold here by construction.
+        if alloc_size >= 0 && alignment > 0 && alignment & (alignment - 1) == 0 {
+            let stack = unsafe { &mut *self.stack.get() };
+            if !stack.top.is_null() && stack.top as usize <= stack.end as usize {
+                let mask = (alignment as usize) - 1;
+                let candidate = stack.top.map_addr(|addr| addr.wrapping_add(mask) & !mask);
+                if candidate as usize <= stack.end as usize
+                    && alloc_size as usize <= (stack.end as usize) - (candidate as usize)
+                {
+                    stack.top = candidate.wrapping_add(alloc_size as usize);
+                    return Ok(candidate);
+                }
+            }
+        }
+        unsafe { self.push_bytes_slow(alloc_size, alignment) }
+    }
+
+    #[cold]
+    unsafe fn push_bytes_slow(&self, alloc_size: i32, alignment: i32) -> RuntimeResult<*mut u8> {
         let services = SystemMemory::default();
         unsafe { mem::push_bytes_with_pool(&mut *self.stack.get(), alloc_size, alignment,
             true, FILE, &services, self.unused.get()) }

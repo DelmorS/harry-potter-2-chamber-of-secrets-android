@@ -94,7 +94,14 @@ pub fn vm_call(access: CoreAccess<'_>, object: *mut c_void, function: *mut c_voi
         || function_name == "TurnOn"
         || function_name == "TurnOff"
         || function_name == "CastSpell"
-        || (function_name == "Tick" && object_name.contains("LumosLight"));
+        || (function_name == "Tick" && object_name.contains("LumosLight"))
+        || (std::env::var_os("HP2_TRACE_MENU").is_some()
+            && (object_name.contains("FEBook") || object_name.contains("HPConsole") || object_name.contains("FEMainPage")))
+        || (std::env::var_os("HP2_TRACE_MENU").is_some()
+            && ["Book", "Page", "UWindow", "Console", "Menu", "Open", "Close", "Hide", "Launch", "Show", "Created", "Startup", "Cutscene", "CutScene", "Skip", "Movie", "Intro"]
+                .iter()
+                .any(|needle| function_name.contains(needle)));
+    let trace = trace || std::env::var_os("HP2_TRACE_ALL").is_some();
     if !trace {
         return;
     }

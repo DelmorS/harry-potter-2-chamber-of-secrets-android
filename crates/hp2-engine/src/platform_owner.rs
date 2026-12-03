@@ -966,7 +966,8 @@ pub unsafe fn open_viewport_window(
         let height = unsafe { ptr::addr_of!((*client).base.windowed_viewport_y).read_unaligned() };
         let (mut width, mut height) = hp2_platform::viewport::open_window_size(new_x, new_y, open_x, open_y, width, height);
         let startup = unsafe { ptr::addr_of!((*client).startup_fullscreen).read_unaligned() != 0 };
-        let desktop = unsafe { ptr::addr_of!((*client).use_desktop_resolution).read_unaligned() != 0 };
+        // Phones always render at the screen's own size (rotation follows via `resize`).
+        let desktop = cfg!(target_os = "android") || unsafe { ptr::addr_of!((*client).use_desktop_resolution).read_unaligned() != 0 };
         let preference = if temporary { None } else {
             match crate::stock_display_transition::explicit_mode(access) {
                 Ok(mode) => mode,
@@ -1141,7 +1142,7 @@ impl CoreInputBackend<'_> {
         let viewport = unsafe { &mut *self.viewport };
         // SDL reports the desktop drawable's size on fullscreen transitions.
         // It must not replace the selected logical resolution.
-        if hp2_platform::viewport::is_fullscreen(viewport.blit_flags) { return Ok(()); }
+        if !cfg!(target_os = "android") && hp2_platform::viewport::is_fullscreen(viewport.blit_flags) { return Ok(()); }
         let state = hp2_platform::viewport::resize_viewport(
             hp2_platform::viewport::ViewportSize { blit_flags: viewport.blit_flags, size_x: viewport.base.size_x, size_y: viewport.base.size_y, color_bytes: viewport.base.color_bytes },
             hp2_platform::viewport::BLIT_NO_WINDOW_CHANGE, width, height, hp2_platform::viewport::INDEX_NONE,
@@ -1165,6 +1166,10 @@ impl CoreInputBackend<'_> {
         }
         let render_device = unsafe { ptr::addr_of!((*viewport).base.ren_dev).read_unaligned() };
         if !render_device.is_null() {
+            // Fullscreen scene targets are sized for the logical resolution; rebuild them for the new one.
+            let staged = if cfg!(target_os = "android") && hp2_platform::viewport::is_fullscreen(state.blit_flags) && state.size_x > 0 && state.size_y > 0 {
+                Some(unsafe { crate::render_device_owner::prepare_fullscreen_targets(self.access, render_device.cast(), ptr::addr_of_mut!((*viewport).base), state.size_x as u32, state.size_y as u32)? })
+            } else { None };
             let resized = unsafe {
                 crate::render_device_owner::set_res(
                     self.access,
@@ -1177,6 +1182,9 @@ impl CoreInputBackend<'_> {
                 )?
             };
             if !resized { return Err(RuntimeError::new("SDL viewport renderer resize failed")); }
+            if let Some(staged) = staged {
+                unsafe { crate::render_device_owner::commit_fullscreen_targets(self.access, render_device.cast(), ptr::addr_of_mut!((*viewport).base), staged)?; }
+            }
         }
         Ok(())
     }

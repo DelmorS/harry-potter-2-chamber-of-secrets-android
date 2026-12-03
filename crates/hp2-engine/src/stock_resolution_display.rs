@@ -8,8 +8,7 @@ use hp2_core::{core_access::{CoreAccess, RuntimeError, RuntimeResult}, name_owne
 use std::ffi::c_void;
 
 unsafe fn loaded_class(access: CoreAccess<'_>, path: &str) -> RuntimeResult<Option<*mut UClass>> {
-    let text: Vec<u32> = path.chars().map(u32::from).collect();
-    Ok(unsafe { access.find_object_by_name(access.native_class("Core.Class")?, &text)? }.map(|p| p.cast()))
+    unsafe { crate::ui_host::find_class(access, path) }
 }
 unsafe fn field(access: CoreAccess<'_>, class: *mut UClass, name: &str, kind: &str, width: usize) -> RuntimeResult<Option<*mut UProperty>> {
     let name = access.intern_str(name, FindName::Find)?;
@@ -54,6 +53,13 @@ mod texture_layout_tests {
 /// The engine and its client are live. All reflected objects are borrowed only
 /// within this synchronous post-tick pass; no raw pointers are retained.
 pub(crate) unsafe fn sync(access: CoreAccess<'_>, engine: *mut UGameEngine) -> RuntimeResult<()> {
+    // The pass below walks the whole object table. The pages it fixes up are only on screen in
+    // menus; in gameplay a slow refresh is plenty (it cost ~4% of every frame on Android).
+    static SKIPPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !hp2_platform::game_controller::menu_mode() {
+        if SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 { return Ok(()); }
+    }
+    SKIPPED.store(0, std::sync::atomic::Ordering::Relaxed);
     let client = unsafe { (*engine).client.cast::<UClient>() };
     if client.is_null() { return Ok(()); }
     let Some(page_class) = (unsafe { loaded_class(access, "HGame.FESoundVideoPage")? }) else { return Ok(()); };

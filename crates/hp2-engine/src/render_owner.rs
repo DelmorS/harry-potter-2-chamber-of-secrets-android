@@ -484,6 +484,7 @@ impl<'a> CoreSceneStackOps<'a> {
         self.error.borrow_mut().take()
     }
 
+    #[inline]
     fn owner(&self, stack: *mut std::ffi::c_void) -> Option<&MemStackOwner> {
         [
             self.engine_memory,
@@ -1073,7 +1074,16 @@ pub(crate) unsafe fn exec(
     }
     }
 
+/// Set once any `stat ...` display is toggled. Until then the per-surface stat timers (two clock
+/// reads per mesh section, several percent of a frame in busy scenes) are skipped: nothing would
+/// show their numbers.
+pub(crate) static STATS_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn stats_requested() -> bool {
+    STATS_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 unsafe fn toggle(render: *mut URender, field: impl FnOnce(*mut URender) -> *mut u32) {
+    STATS_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
     unsafe {
         let field = field(render);
         field.write_unaligned(field.read_unaligned() ^ 1);

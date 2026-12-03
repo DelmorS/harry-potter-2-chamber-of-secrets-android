@@ -473,6 +473,14 @@ pub fn run_with<A: DriverPolicyAdapter>(
         }
         Hp2WgpuDriverAction::Unlock => {
             h.i(UnlockDevice)?;
+            // Debug aid: HP2_DRAW_STATS=1 logs the draw counters every 300 frames.
+            static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *ENABLED.get_or_init(|| std::env::var_os("HP2_DRAW_STATS").is_some())
+                && FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 300 == 299
+            {
+                h.i(DrawCountsLog)?;
+            }
             Ok(0)
         }
         Hp2WgpuDriverAction::SetSceneNode => {

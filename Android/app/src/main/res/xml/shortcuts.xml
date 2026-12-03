@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Long-press the launcher icon -> "Game setup" reopens the setup screen. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="choose_folder"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_choose_short"
+        android:shortcutLongLabel="@string/shortcut_choose_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.hp2.game"
+            android:targetClass="com.hp2.game.SetupActivity">
+            <extra android:name="com.hp2.game.CHOOSE_FOLDER" android:value="true" />
+        </intent>
+    </shortcut>
+</shortcuts>

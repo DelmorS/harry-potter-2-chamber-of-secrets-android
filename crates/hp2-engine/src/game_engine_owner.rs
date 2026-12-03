@@ -193,6 +193,9 @@ pub unsafe fn tick(access: CoreAccess<'_>, engine: *mut UGameEngine, delta: f32)
         }
     };
     let _ = unsafe { crate::ui_mirror::tick(access) };
+    #[cfg(target_os = "android")]
+    unsafe { crate::ui_console_views::android_open_main_menu(access) };
+    unsafe { crate::start_menu::tick(access) };
     // Apply what the Rust menus queued, through the same Notify path a stock click takes.
     if let Err(error) = unsafe { crate::ui_pages::tick(access) } {
         if let Ok(category) = access.intern_str("Warning", hp2_core::name_owner::FindName::Add) {
@@ -224,6 +227,9 @@ pub unsafe fn tick(access: CoreAccess<'_>, engine: *mut UGameEngine, delta: f32)
     }
     unsafe { crate::live_texture_detail::sync(access, engine)?; }
     let result = unsafe { crate::game_tick_owner::tick(access, engine, delta) };
+    if let Err(error) = unsafe { crate::music_resume::tick(access, engine, delta) } {
+        eprintln!("HP2_MUSIC restore failed: {error:?}");
+    }
     #[cfg(feature = "sdl")]
     unsafe { crate::stock_resolution_transaction::process_timeouts(access); }
     // Process pending rollback even when the hook is unavailable or the tick
@@ -257,6 +263,9 @@ pub unsafe fn tick(access: CoreAccess<'_>, engine: *mut UGameEngine, delta: f32)
         unsafe { crate::stock_resolution_display::sync(access, engine)?; }
     }
     unsafe { crate::stock_fps_menu::probe(access); }
+    if result.is_ok() {
+        unsafe { crate::debug_travel::tick(access, engine)?; }
+    }
     result
 }
 

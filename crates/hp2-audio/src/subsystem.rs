@@ -519,6 +519,15 @@ impl Subsystem {
         flags: i32,
         info: &SoundInfo,
     ) -> HostResult<bool> {
+        // With every stream slot taken the original creates (and primes) a file stream only
+        // to destroy it again; crowded hubs retry looping ambients every frame. Fail first,
+        // with the same log lines, so the retry costs no file I/O.
+        if self.streams.iter().all(|stream| stream.id != 0) {
+            self.get_new_stream_struct(host)?;
+            let name = host.sound_name(sound)?;
+            host.log(LogKind::DevSound, &format!("Failed to register sound: {name}"))?;
+            return Ok(false);
+        }
         let decoded_length = info
             .raw_num_samples
             .wrapping_mul(info.raw_bits_per_sample / 8)
@@ -757,6 +766,13 @@ impl Subsystem {
             LogKind::DevSound,
             &format!("More than {MAX_AUDIOSTREAMS} streams in use"),
         )?;
+        // Diagnostics: name the holders the first few times the pool runs dry.
+        static REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if REPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+            let mut names: Vec<&str> = self.streams.iter().map(|stream| stream.name.as_str()).collect();
+            names.sort_unstable();
+            host.log(LogKind::DevSound, &format!("Streams in use: {}", names.join(", ")))?;
+        }
         Ok(-1)
     }
 }

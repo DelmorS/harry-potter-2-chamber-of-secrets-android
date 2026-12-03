@@ -177,7 +177,7 @@ impl Native<'_> {
                     // SAFETY: native FName text is live, NUL-terminated, and
                     // shorter than NAME_SIZE. Copy before callbacks can reenter.
                     unsafe {
-                        let length = libc::wcslen(name);
+                        let length = libc::wcslen(name.cast());
                         let text = matcher.as_mut_ptr().cast::<i32>();
                         std::ptr::copy_nonoverlapping(name, text, length);
                         *text.add(length) = i32::from(b'=');
@@ -426,15 +426,15 @@ pub(crate) unsafe fn initialize_state_frame<E>(
 /// Property names and source text are copied snapshots, so import hooks may
 /// reenter Core without retaining a metadata or object-body borrow.
 pub(crate) fn parse_property_assignments<E>(
-    source: &[i32],
-    properties: impl IntoIterator<Item = (usize, Vec<i32>)>,
-    mut import: impl FnMut(usize, &[i32]) -> Result<(), E>,
+    source: &[crate::ansi::Tchar],
+    properties: impl IntoIterator<Item = (usize, Vec<crate::ansi::Tchar>)>,
+    mut import: impl FnMut(usize, &[crate::ansi::Tchar]) -> Result<(), E>,
 ) -> Result<(), E> {
     for (property, mut key) in properties {
         if key.last() == Some(&0) { key.pop(); }
-        key.push(i32::from(b'='));
+        key.push(b'=' as crate::ansi::Tchar);
         key.push(0);
-        let mut value = [0i32; 1024];
+        let mut value = [0 as crate::ansi::Tchar; 1024];
         // SAFETY: source and key are NUL-terminated TCHAR strings and value is writable.
         let matched = unsafe {
             crate::text_parse::parse_string(

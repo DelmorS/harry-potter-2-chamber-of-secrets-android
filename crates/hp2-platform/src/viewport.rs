@@ -21,6 +21,8 @@ pub const BLIT_NO_WINDOW_CHANGE: u32 = 0x0020;
 /// `SDL_WINDOW_OPENGL`, `SDL_WINDOW_HIDDEN`, `SDL_WINDOW_BORDERLESS`,
 /// `SDL_WINDOW_RESIZABLE` (`SDL_video.h`, pinned SDL2).
 pub const SDL_WINDOW_OPENGL: u32 = 0x0000_0002;
+#[cfg(target_os = "android")]
+pub const SDL_WINDOW_VULKAN: u32 = 0x1000_0000;
 pub const SDL_WINDOW_HIDDEN: u32 = 0x0000_0008;
 pub const SDL_WINDOW_BORDERLESS: u32 = 0x0000_0010;
 pub const SDL_WINDOW_RESIZABLE: u32 = 0x0000_0020;
@@ -110,6 +112,11 @@ pub fn open_window_size(
 
 /// `SDL_CreateWindow` flags in `OpenWindow` (`SDLViewport.cpp:324-326`).
 pub fn window_flags(temporary: bool, borderless: bool) -> u32 {
+    // Android: an SDL_WINDOW_OPENGL window gets an EGL surface on the
+    // ANativeWindow, which blocks the Vulkan surface WGPU needs.
+    #[cfg(target_os = "android")]
+    let mut flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
+    #[cfg(not(target_os = "android"))]
     let mut flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
     if temporary {
         flags |= SDL_WINDOW_HIDDEN;

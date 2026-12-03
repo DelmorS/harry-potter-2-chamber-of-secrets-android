@@ -507,6 +507,7 @@ impl CoreLodDrawOps<'_> {
 
     fn stat_start(&self, field: unsafe fn(*mut generated::FStats) -> *mut i32) -> Option<u32> {
         if generated::ENGINE_BUILD_STATS == 0 { return None; }
+        if !crate::render_owner::stats_requested() { return None; }
         let engine = self.access.owner_context::<crate::core_owner::EngineState>()?;
         let stats = engine.render_graph.stats_ptr();
         if stats.is_null() { return None; }

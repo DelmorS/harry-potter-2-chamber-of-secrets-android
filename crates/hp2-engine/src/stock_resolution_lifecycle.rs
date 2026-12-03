@@ -11,7 +11,7 @@ pub(crate) enum Event {
 }
 
 unsafe fn class(a: CoreAccess<'_>) -> RuntimeResult<Option<*mut UClass>> {
-    Ok(unsafe { a.find_object_by_name(a.native_class("Core.Class")?, &"HGame.FESoundVideoPage".chars().map(u32::from).collect::<Vec<_>>())? }.map(|p| p.cast()))
+    unsafe { crate::ui_host::find_class(a, "HGame.FESoundVideoPage") }
 }
 unsafe fn function(a: CoreAccess<'_>, class: *mut UClass, name: &str) -> RuntimeResult<*mut UFunction> {
     let f = unsafe { a.find_field(class.cast(), a.intern_str(name, FindName::Find)?, a.native_class("Core.Function")?) }.cast::<UFunction>();

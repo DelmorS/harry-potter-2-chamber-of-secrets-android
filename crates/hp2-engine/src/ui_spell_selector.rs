@@ -64,8 +64,20 @@ fn hotkey_font(width: i32) -> Font {
     })
 }
 
+/// Retail scales by width only, which on a wide canvas (phones, 16:9) pushes the column of three
+/// icons past the bottom edge. Capping by the 4:3 height keeps 640x480-proportioned canvases
+/// identical to retail.
+fn layout_scale(size: (i32, i32)) -> f32 {
+    let by_width = size.0 as f32 / BASE_WIDTH;
+    let by_height = size.1 as f32 / BASE_HEIGHT;
+    if by_height > 0. { by_width.min(by_height) } else { by_width }
+}
+
+/// Height of the 4:3 canvas the retail layout was made for.
+const BASE_HEIGHT: f32 = 480.;
+
 fn view(model: &Selector) -> Node {
-    let scale = model.size.0 as f32 / BASE_WIDTH * model.hud;
+    let scale = layout_scale(model.size) * model.hud;
     let x = (2. * scale) as i32;
     let mut y = (START_Y * scale) as i32;
     let mut children = Vec::with_capacity(6);
@@ -429,7 +441,7 @@ pub(super) fn assert_view() {
         current.set(resized);
         ui.resize(width as f32, 720.);
         let commands = ui.draw();
-        let scale = width as f32 / BASE_WIDTH;
+        let scale = layout_scale((width, 720));
         let x = (2. * scale) as i32;
         let y = (START_Y * scale) as i32;
         let dx = ((20. * scale) as i32 as f32 - 4.5) as i32;
@@ -442,6 +454,16 @@ pub(super) fn assert_view() {
             "font threshold and integer centering at width {width}: {:?}", commands[1],
         );
     }
+    // A wide canvas (phone) is capped by its height: the column ends above the bottom edge.
+    let mut wide = model.clone();
+    wide.size = (2659, 1061);
+    current.set(wide);
+    ui.resize(2659., 1061.);
+    let bottom = ui.draw().iter().filter_map(|cmd| match cmd {
+        DrawCmd::Image { rect, .. } => Some(rect.y + rect.h),
+        _ => None,
+    }).fold(0f32, f32::max);
+    assert!(bottom > 0. && bottom <= 1061., "selector bottom {bottom}");
     let mut absent = model;
     absent.icons[1].texture = None;
     current.set(absent);

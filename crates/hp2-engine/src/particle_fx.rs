@@ -1761,7 +1761,12 @@ pub unsafe fn update(
 
             let mut step = step;
             if step == 0.0 {
-                step = (*fx).age - (*fx).elapsed_time;
+                let pending = take_pending_step(fx);
+                // A fresh emitter (or one reusing a destroyed emitter's address) starts from Age.
+                step = match pending {
+                    Some(pending) if (*fx).elapsed_time != 0.0 => pending,
+                    _ => (*fx).age - (*fx).elapsed_time,
+                };
             }
             (*fx).elapsed_time += step;
 
@@ -1941,7 +1946,7 @@ pub unsafe fn tick(
                 let list = (*fx).particle_list;
                 let has_particles = !list.is_null() && svc.list_size((*fx).particle_list)? > 0;
                 if has_particles || max_val((*fx).particles_per_sec) > 0.0 {
-                    (*fx).age += delta_seconds;
+                    (*fx).age = accumulate_age(fx, (*fx).age, delta_seconds);
                     if !editor && (*fx).particles_max > 0 && (*fx).particles_per_sec.base > 0.0 {
                         let sys_life = (*fx).particles_max as f32 / (*fx).particles_per_sec.base
                             + max_lifetime(fx);
@@ -1952,6 +1957,46 @@ pub unsafe fn tick(
                 }
             }
         }
+    })
+}
+
+/// `Age += DeltaSeconds` without losing time to `f32` rounding.
+///
+/// Emitters placed with a large pre-aged `Age` (seen: 353786 s, one ulp = 31 ms) never advance
+/// at high frame rates: an 8 ms delta rounds away, `Update` then gets a zero step and the effect
+/// freezes until a slow frame comes along. The part of the delta that did not land in `Age` is
+/// carried per emitter and added on later ticks (compensated summation), so the sum over time is
+/// exact. The carry is always below one ulp of `Age`; a stale entry for a reused address only
+/// nudges a new emitter by that much.
+thread_local! {
+    /// Exact (`f64`) time ticked since the last `Update` per emitter; see `accumulate_age`.
+    static PENDING_STEP: std::cell::RefCell<std::collections::HashMap<usize, f64>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The step `Update(0)` should use: the exact time ticked since the previous update, instead of
+/// `Age - ElapsedTime`, which for a large `Age` only moves in whole ulps (31 ms steps at 353786 s,
+/// so the effect animated at ~32 Hz). `None` for an emitter that has not been ticked yet.
+fn take_pending_step(fx: *mut AParticleFX) -> Option<f32> {
+    PENDING_STEP.with(|pending| pending.borrow_mut().get_mut(&(fx as usize)).map(|step| std::mem::take(step) as f32))
+}
+
+fn accumulate_age(fx: *mut AParticleFX, age: f32, delta: f32) -> f32 {
+    PENDING_STEP.with(|pending| *pending.borrow_mut().entry(fx as usize).or_insert(0.0) += f64::from(delta));
+    thread_local! {
+        static CARRY: std::cell::RefCell<std::collections::HashMap<usize, f32>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    CARRY.with(|carry| {
+        let mut carry = carry.borrow_mut();
+        let pending = carry.get(&(fx as usize)).copied().unwrap_or(0.0);
+        let total = delta + pending;
+        let new_age = age + total;
+        let rest = total - (new_age - age);
+        if rest == 0.0 {
+            carry.remove(&(fx as usize));
+        } else {
+            carry.insert(fx as usize, rest);
+        }
+        new_age
     })
 }
 

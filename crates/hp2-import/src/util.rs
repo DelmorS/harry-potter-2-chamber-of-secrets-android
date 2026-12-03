@@ -104,6 +104,14 @@ pub(crate) fn lexically_relative(base: &Path, path: &Path) -> Option<PathBuf> {
     }
     let base_components: Vec<_> = base.components().collect();
     let path_components: Vec<_> = path.components().collect();
+    // Different Windows drives/prefixes have no relative path (and pushing a
+    // prefix component onto a PathBuf would replace the whole result).
+    if let (Some(a @ std::path::Component::Prefix(_)), Some(b)) =
+        (base_components.first(), path_components.first())
+        && a != b
+    {
+        return None;
+    }
     let common = base_components
         .iter()
         .zip(path_components.iter())

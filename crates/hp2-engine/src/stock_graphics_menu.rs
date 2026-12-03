@@ -79,8 +79,33 @@ fn owner(a: CoreAccess<'_>, state: &mut State) -> RuntimeResult<()> {
 }
 pub(crate) fn live(a: CoreAccess<'_>, p: *mut UObject) -> bool { !p.is_null() && a.contains_object(p) }
 pub(crate) unsafe fn is_a(a: CoreAccess<'_>, p: *mut UObject, class: *mut UClass) -> bool { live(a,p) && unsafe { hp2_core::object_model::is_a(p.cast(),class.cast()) } }
+/// `find_field` by name, memoized: the UI reads and writes a few dozen properties by name every
+/// frame, and an uncached lookup interns the name and walks the class fields each time (~8% of a
+/// frame on a phone). Keyed by struct address, so the cache is dropped whenever an object is
+/// freed (`CoreAccess::object_free_epoch`); hits compare the stored name and kind exactly.
+pub(crate) unsafe fn find_property(a: CoreAccess<'_>, st: *mut UStruct, name: &str, kind: &str) -> RuntimeResult<*mut UProperty> {
+    use std::hash::{Hash, Hasher};
+    struct Entry { name: Box<str>, kind: Box<str>, property: *mut UProperty }
+    thread_local! {
+        static CACHE: std::cell::RefCell<(u64, std::collections::HashMap<(usize, u64), Vec<Entry>>)> = std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new()));
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut hasher);
+    kind.hash(&mut hasher);
+    let key = (st as usize, hasher.finish());
+    let epoch = a.object_free_epoch();
+    let hit = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != epoch { cache.0 = epoch; cache.1.clear(); }
+        cache.1.get(&key).and_then(|entries| entries.iter().find(|e| &*e.name == name && &*e.kind == kind).map(|e| e.property))
+    });
+    if let Some(property) = hit { return Ok(property); }
+    let property = unsafe { a.find_field(st,a.intern_str(name,FindName::Find)?,a.native_class(kind)?) }.cast::<UProperty>();
+    CACHE.with(|cache| cache.borrow_mut().1.entry(key).or_default().push(Entry { name: name.into(), kind: kind.into(), property }));
+    Ok(property)
+}
 pub(crate) unsafe fn field(a: CoreAccess<'_>, st: *mut UStruct, name: &str, kind: &str, width: usize, size: usize, arg: bool) -> RuntimeResult<usize> {
-    let p = unsafe { a.find_field(st,a.intern_str(name,FindName::Find)?,a.native_class(kind)?) }.cast::<UProperty>();
+    let p = unsafe { find_property(a, st, name, kind)? };
     if p.is_null() { return Err(RuntimeError::new(&format!("Graphics menu missing {name}"))); }
     let off = usize::try_from(unsafe { (*p).offset }).map_err(|_| RuntimeError::new("Graphics menu negative offset"))?;
     if unsafe { (*p).array_dim } != 1 || usize::try_from(unsafe { (*p).element_size }).ok() != Some(width) || off.checked_add(width).is_none_or(|n| n > size) || (arg && unsafe { (*p).property_flags } & 0x80 == 0) { return Err(RuntimeError::new(&format!("Graphics menu invalid field {name}"))); }
@@ -92,13 +117,13 @@ pub(crate) unsafe fn prop(a: CoreAccess<'_>, p: *mut UObject, name: &str, kind: 
 }
 pub(crate) unsafe fn object(a: CoreAccess<'_>, p: *mut UObject, name: &str) -> RuntimeResult<*mut UObject> { Ok(unsafe { prop(a,p,name,"Core.ObjectProperty",size_of::<*mut c_void>())?.cast::<*mut UObject>().read_unaligned() }) }
 pub(crate) unsafe fn boolean(a: CoreAccess<'_>, p: *mut UObject, name: &str, v: bool) -> RuntimeResult<()> {
-    let f = unsafe { a.find_field((*p).class.cast(),a.intern_str(name,FindName::Find)?,a.native_class("Core.BoolProperty")?) }.cast::<UBoolProperty>();
+    let f = unsafe { find_property(a, (*p).class.cast(), name, "Core.BoolProperty")? }.cast::<UBoolProperty>();
     if f.is_null() || unsafe { (*f).bit_mask }.count_ones() != 1 { return Err(RuntimeError::new("Graphics menu invalid boolean")); }
     let slot = unsafe { prop(a,p,name,"Core.BoolProperty",4)? }.cast::<u32>(); let old = unsafe { slot.read_unaligned() }; let mask = unsafe { (*f).bit_mask };
     unsafe { slot.write_unaligned(if v {old | mask} else {old & !mask}); } Ok(())
 }
 pub(crate) unsafe fn read_boolean(a: CoreAccess<'_>, p:*mut UObject, name:&str)->RuntimeResult<bool> {
-    let f=unsafe {a.find_field((*p).class.cast(),a.intern_str(name,FindName::Find)?,a.native_class("Core.BoolProperty")?)}.cast::<UBoolProperty>();
+    let f=unsafe { find_property(a, (*p).class.cast(), name, "Core.BoolProperty")? }.cast::<UBoolProperty>();
     if f.is_null() || unsafe {(*f).bit_mask}.count_ones()!=1 {return Err(RuntimeError::new("Graphics menu invalid boolean"));}
     Ok(unsafe {prop(a,p,name,"Core.BoolProperty",4)?.cast::<u32>().read_unaligned()} & unsafe {(*f).bit_mask} != 0)
 }

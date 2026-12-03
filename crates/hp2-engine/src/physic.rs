@@ -1351,6 +1351,13 @@ pub unsafe fn mount(
                             &extent,
                         )? == 0
                         {
+                            // Port-only level fix (`level_fixups`): a `UBox` line check reports the
+                            // contact on the box surface ("move inward by extent"), not the swept
+                            // centre a BSP trace reports, so a box top always looks lower than the
+                            // pawn. For the one box the level fixes make mountable, report the centre.
+                            if crate::level_fixups::is_extra_mountable(hit2.actor) {
+                                hit2.location.z += extent.z;
+                            }
                             let threshold = if (*pawn).base.physics == PHYS_FALLING {
                                 0.0
                             } else {

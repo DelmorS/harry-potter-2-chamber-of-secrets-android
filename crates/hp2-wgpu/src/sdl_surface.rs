@@ -9,7 +9,7 @@ use core::mem::{align_of, offset_of, size_of};
 use core::num::NonZeroIsize;
 use core::ptr::NonNull;
 use raw_window_handle::{
-    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
+    AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
     XlibDisplayHandle, XlibWindowHandle, WindowsDisplayHandle, Win32WindowHandle,
 };
 
@@ -47,6 +47,13 @@ struct SdlWaylandInfo {
 }
 
 #[repr(C)]
+struct SdlAndroidInfo {
+    /// `ANativeWindow *`.
+    window: *mut c_void,
+    _surface: *mut c_void,
+}
+
+#[repr(C)]
 struct SdlWin32Info {
     window: *mut c_void,
     _hdc: *mut c_void,
@@ -62,6 +69,7 @@ const _: () = {
     assert!(size_of::<SdlX11Info>() == 16);
     assert!(size_of::<SdlWaylandInfo>() == 64);
     assert!(size_of::<SdlWin32Info>() == 24);
+    assert!(size_of::<SdlAndroidInfo>() == 16);
 };
 
 unsafe extern "C" {
@@ -73,11 +81,27 @@ unsafe extern "C" {
 const SDL_SYSWM_WINDOWS: c_int = 1;
 const SDL_SYSWM_X11: c_int = 2;
 const SDL_SYSWM_WAYLAND: c_int = 6;
+const SDL_SYSWM_ANDROID: c_int = 9;
 
 #[derive(Clone, Copy)]
 pub struct SdlWindowHandles {
     display: RawDisplayHandle,
     window: RawWindowHandle,
+}
+
+impl SdlWindowHandles {
+    /// Identity of the native window behind the SDL window. On Android SDL
+    /// swaps the `ANativeWindow` when the app returns from the background,
+    /// so a changed key means the WGPU surface must be recreated.
+    pub fn window_key(&self) -> usize {
+        match self.window {
+            RawWindowHandle::AndroidNdk(handle) => handle.a_native_window.as_ptr() as usize,
+            RawWindowHandle::Xlib(handle) => handle.window as usize,
+            RawWindowHandle::Wayland(handle) => handle.surface.as_ptr() as usize,
+            RawWindowHandle::Win32(handle) => handle.hwnd.get() as usize,
+            _ => 0,
+        }
+    }
 }
 
 /// Returns the platform's real SDL window/display handles, or `None` when SDL
@@ -123,6 +147,13 @@ pub unsafe fn window_handles(window: *mut c_void) -> Option<SdlWindowHandles> {
             Some(SdlWindowHandles {
                 display: RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
                 window: RawWindowHandle::Win32(unsafe { Win32WindowHandle::new(hwnd) }),
+            })
+        }
+        SDL_SYSWM_ANDROID => {
+            let android = unsafe { &*((&info.info as *const SdlSyswmUnion).cast::<SdlAndroidInfo>()) };
+            Some(SdlWindowHandles {
+                display: RawDisplayHandle::Android(AndroidDisplayHandle::new()),
+                window: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(NonNull::new(android.window)?)),
             })
         }
         _ => None,

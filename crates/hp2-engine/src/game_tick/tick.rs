@@ -212,6 +212,22 @@ pub unsafe fn get_max_tick_rate(s: &S, e: *mut c_void) -> Result<f32, i32> {
 /// # Safety
 /// Engine handles must be the live objects the C++ shell passes. Null
 /// `Client`/`GLevel` dereferences crash as the original does.
+/// Wall time (ns, summed) of the level ticks and of the client tick (rendering); read and reset
+/// by [`take_phase_ms`] for `HP2_FRAME_TIMING`.
+static PHASE_WORLD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHASE_CLIENT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Summed milliseconds since the last call: (world tick, client tick, swapchain acquire,
+/// submit + present). The last two are zero without the wgpu renderer.
+pub fn take_phase_ms() -> (f64, f64, f64, f64) {
+    let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e6;
+    #[cfg(feature = "renderer-wgpu")]
+    let gpu = (take(&hp2_wgpu::PHASE_ACQUIRE_NS), take(&hp2_wgpu::PHASE_UNLOCK_NS));
+    #[cfg(not(feature = "renderer-wgpu"))]
+    let gpu = (0.0, 0.0);
+    (take(&PHASE_WORLD_NS), take(&PHASE_CLIENT_NS), gpu.0, gpu.1)
+}
+
 pub unsafe fn tick_with<O: TickOps>(s: &O, e: *mut c_void, dt: f32) -> Result<(), O::Error> {
     unsafe {
         if s.replay_paused(e)? != 0 {
@@ -264,6 +280,7 @@ pub unsafe fn tick_with<O: TickOps>(s: &O, e: *mut c_void, dt: f32) -> Result<()
         unsafe { super::set_engine_game_cycles(e, 0) };
         let v = clock(s, unsafe { super::engine_game_cycles(e) })?;
         unsafe { super::set_engine_game_cycles(e, v) };
+        let world_start = std::time::Instant::now();
         if !unsafe { super::g_level(e) }.is_null() {
             s.level_tick_all(unsafe { super::g_level(e) }, dt)?;
         }
@@ -279,6 +296,7 @@ pub unsafe fn tick_with<O: TickOps>(s: &O, e: *mut c_void, dt: f32) -> Result<()
                 s.level_tick_all(actor_level, dt)?;
             }
         }
+        PHASE_WORLD_NS.fetch_add(world_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let v = unclock(s, unsafe { super::engine_game_cycles(e) })?;
         unsafe { super::set_engine_game_cycles(e, v) };
 
@@ -429,7 +447,9 @@ pub unsafe fn tick_with<O: TickOps>(s: &O, e: *mut c_void, dt: f32) -> Result<()
             local_client = clock(s, local_client)?;
             let vp0 = unsafe { super::client_viewport(client, 0) };
             s.viewport_event_view_flash(vp0, dt)?;
+            let client_start = std::time::Instant::now();
             s.client_tick(client)?;
+            PHASE_CLIENT_NS.fetch_add(client_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             local_client = unclock(s, local_client)?;
         }
         unsafe { super::set_engine_client_cycles(e, local_client) };

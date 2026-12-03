@@ -438,6 +438,8 @@ fn prepare_file(file: &ConfigFile) -> RuntimeResult<Option<Vec<u8>>> {
 }
 
 fn read_config_bytes(path: &Path) -> RuntimeResult<Option<Vec<u8>>> {
+    let resolved = crate::unix_path::resolve_case(path);
+    let path = resolved.as_path();
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.file_type().is_file() => {
             return Err(RuntimeError::new("Configuration path is not a regular file").with_context(&path.display().to_string()));

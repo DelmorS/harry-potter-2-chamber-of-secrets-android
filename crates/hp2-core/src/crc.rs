@@ -80,7 +80,8 @@ pub unsafe fn string_crc(data: *const Tchar, uppercase: bool) -> u32 {
         crc = update(crc, value as u8);
         #[cfg(any(
             all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "android", target_arch = "aarch64")
         ))]
         let high = ((character as i32 >> 8) & 0xff) as u8;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

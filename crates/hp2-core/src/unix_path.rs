@@ -55,7 +55,78 @@ pub unsafe fn unix_path(path: *const c_char) -> Option<*mut c_char> {
             }
             cursor = cursor.add(1);
         }
+        #[cfg(target_os = "android")]
+        resolve_case_in_place(buffer, length);
         Some(buffer)
+    }
+}
+
+/// Android's filesystem is case sensitive, but the game data and its scripts
+/// were written for case-insensitive volumes (`..\music\X.ogg` vs `Music/`,
+/// `HPDialog.usa` vs `HpDialog.usa`). When the exact path is missing, returns
+/// the path with each component rewritten to the on-disk spelling that matches
+/// ignoring ASCII case; unresolvable tails keep the caller's spelling. On other
+/// platforms (and when the path exists) the path is returned unchanged.
+pub fn resolve_case(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::{Component, PathBuf};
+
+        if path.as_os_str().is_empty() || path.exists() {
+            return path.to_path_buf();
+        }
+        let mut resolved = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Normal(part) => {
+                    let candidate = resolved.join(part);
+                    if candidate.exists() {
+                        resolved.push(part);
+                        continue;
+                    }
+                    let directory = if resolved.as_os_str().is_empty() { PathBuf::from(".") } else { resolved.clone() };
+                    let mut chosen = part.to_os_string();
+                    if let Ok(entries) = std::fs::read_dir(&directory) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            if name.as_bytes().eq_ignore_ascii_case(part.as_bytes()) {
+                                chosen = name;
+                                break;
+                            }
+                        }
+                    }
+                    resolved.push(OsStr::from_bytes(chosen.as_bytes()));
+                }
+                other => resolved.push(other.as_os_str()),
+            }
+        }
+        resolved
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// In-place [`resolve_case`] for the `PATH()` buffer; only rewrites when the
+/// result has the same byte length.
+///
+/// # Safety
+/// `buffer` must hold a NUL-terminated string of `length` bytes.
+#[cfg(target_os = "android")]
+unsafe fn resolve_case_in_place(buffer: *mut c_char, length: usize) {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: the caller guarantees `length` readable/writable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), length) };
+    let resolved = resolve_case(std::path::Path::new(std::ffi::OsStr::from_bytes(bytes)));
+    let mut output = resolved.as_os_str().as_bytes().to_vec();
+    if bytes.last() == Some(&b'/') && output.last() != Some(&b'/') {
+        output.push(b'/');
+    }
+    if output.len() == length {
+        bytes.copy_from_slice(&output);
     }
 }
 

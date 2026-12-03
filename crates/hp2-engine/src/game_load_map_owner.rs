@@ -548,7 +548,7 @@ impl LoadMapOps for CoreOps<'_> {
                     self.log_format(&format!("Bringing {full_name} up for play ({rate})..."))?;
                     Ok(0)
                 }
-                ClearTime => { ptr::addr_of_mut!((*level).time_seconds).cast::<f64>().write_unaligned(0.0); Ok(0) }
+                ClearTime => { ptr::addr_of_mut!((*level).time_seconds).cast::<i64>().write_unaligned(0); Ok(0) }
                 ClearInfoTime => {
                     let info = crate::package_map_level_owner::level_info(level)?;
                     (*info).time_seconds = 0.0;
@@ -556,7 +556,13 @@ impl LoadMapOps for CoreOps<'_> {
                 }
                 SyncTime => {
                     let info = crate::package_map_level_owner::level_info(level)?;
-                    ptr::addr_of_mut!((*level).time_seconds).cast::<f64>().write_unaligned(f64::from((*info).time_seconds));
+                    // `FTime` is 32.32 fixed point (`hp2_core::time`), as the level tick and the package
+                    // serializer read it. Writing the float's binary64 bits here made a loaded level's
+                    // TimeSeconds ~1e9, where `f32` can no longer advance by a frame.
+                    ptr::addr_of_mut!((*level).time_seconds).cast::<i64>().write_unaligned(hp2_core::time::from_float((*info).time_seconds));
+                    // This is the already-begun (saved level) branch of BeginPlay: saves drop
+                    // `AuxAnims`, so attach the loaded animation channels to their owners again.
+                    crate::actor_anim_owner::relink_loaded_channels(self.access, level)?;
                     Ok(0)
                 }
                 FirstDynamic => { (*level).i_first_dynamic_actor = a as i32; Ok(0) }
@@ -1577,8 +1583,13 @@ pub unsafe fn load_map(
     let loaded = game_load_map::run_with(ops, 0, 0);
     load_profile::report(access, load_started.elapsed());
     loaded?;
+    let level: *mut ULevel = unsafe { (*engine).g_level.cast() };
+    // Port-only fixes for retail level-design softlocks; a failure must not fail the load.
+    if let Err(error) = unsafe { crate::level_fixups::apply(access, level) } {
+        eprintln!("HP2_LEVEL_FIX failed: {error}");
+    }
     // The source API returns GLevel after policy success, not the policy's auxiliary value.
-    Ok(unsafe { (*engine).g_level.cast() })
+    Ok(level)
 }
 fn utf32_to_string(text: &[u32]) -> RuntimeResult<String> {
     let mut result = String::with_capacity(text.len());

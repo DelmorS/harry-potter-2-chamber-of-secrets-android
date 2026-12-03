@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Placeholder launcher icon (no game artwork in the repository). Build/make_android_icon.py
+     writes drawable-<density>/ic_launcher_{foreground,background}.png from a retail Game.ico;
+     those PNGs take precedence over these vectors and are gitignored. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#F2C14E" android:strokeColor="#7A5410" android:strokeWidth="1.5"
+        android:strokeLineJoin="round" android:pathData="M54.00,30.00 L60.47,47.10 L78.73,47.97 L64.46,59.40 L69.28,77.03 L54.00,67.00 L38.72,77.03 L43.54,59.40 L29.27,47.97 L47.53,47.10 Z" />
+</vector>

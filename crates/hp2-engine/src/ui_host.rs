@@ -14,12 +14,46 @@ pub(crate) fn name_of(a: CoreAccess<'_>, object: *mut UObject) -> String {
 }
 pub(crate) fn class_name_of(a: CoreAccess<'_>, object: *mut UObject) -> String { name_of(a, unsafe { (*object).class.cast() }) }
 
+/// `find_object_by_name` memoized for the per-frame UI: found objects are kept per (class, path)
+/// until any object is freed (`CoreAccess::object_free_epoch`); a miss is reused only while the
+/// object count is unchanged, because the package that holds the object may load later.
+pub(crate) unsafe fn find_named(a: CoreAccess<'_>, class: &str, path: &str) -> RuntimeResult<Option<*mut UObject>> {
+    use std::hash::{Hash, Hasher};
+    struct Entry { class: Box<str>, path: Box<str>, object: usize, objects: i32 }
+    thread_local! {
+        static CACHE: std::cell::RefCell<(u64, std::collections::HashMap<u64, Vec<Entry>>)> = std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new()));
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    class.hash(&mut hasher);
+    path.hash(&mut hasher);
+    let key = hasher.finish();
+    let epoch = a.object_free_epoch();
+    let objects = a.object_count();
+    let hit = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != epoch { cache.0 = epoch; cache.1.clear(); }
+        cache.1.get(&key).and_then(|entries| entries.iter().find(|e| &*e.class == class && &*e.path == path)
+            // A miss stays valid only while no object was added (a package may load the object).
+            .filter(|e| e.object != 0 || e.objects == objects)
+            .map(|e| e.object))
+    });
+    if let Some(object) = hit { return Ok((object != 0).then_some(object as *mut UObject)); }
+    let found = unsafe { a.find_object_by_name(a.native_class(class)?, &path.chars().map(u32::from).collect::<Vec<_>>())? };
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let entries = cache.1.entry(key).or_default();
+        entries.retain(|e| !(&*e.class == class && &*e.path == path));
+        entries.push(Entry { class: class.into(), path: path.into(), object: found.map_or(0, |o| o as usize), objects });
+    });
+    Ok(found.map(|p| p.cast()))
+}
+
 pub(crate) unsafe fn find_class(a: CoreAccess<'_>, path: &str) -> RuntimeResult<Option<*mut UClass>> {
-    Ok(unsafe { a.find_object_by_name(a.native_class("Core.Class")?, &path.chars().map(u32::from).collect::<Vec<_>>())? }.map(|p| p.cast()))
+    Ok(unsafe { find_named(a, "Core.Class", path)? }.map(|p| p.cast()))
 }
 
 pub(crate) unsafe fn find_texture(a: CoreAccess<'_>, path: &str) -> RuntimeResult<*mut UObject> {
-    let texture = unsafe { a.find_object_by_name(a.native_class("Engine.Texture")?, &path.chars().map(u32::from).collect::<Vec<_>>())? };
+    let texture = unsafe { find_named(a, "Engine.Texture", path)? };
     texture.map(|p| p.cast()).ok_or_else(|| RuntimeError::new(&format!("Texture {path} not found")))
 }
 

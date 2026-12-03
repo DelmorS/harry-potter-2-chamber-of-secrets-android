@@ -1,0 +1,25 @@
+[package]
+name = "hp2-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Android entry point: SDLActivity loads `libmain.so` and calls `SDL_main`.
+# The game itself is the unchanged `hp2-game` binary source (see src/lib.rs).
+[lib]
+name = "main"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+hp2-game = { path = "../hp2-game" }
+hp2-abi.workspace = true
+hp2-core.workspace = true
+hp2-engine = { workspace = true, features = ["sdl", "openal", "renderer-wgpu"] }
+hp2-launcher.workspace = true
+hp2-platform = { workspace = true, features = ["sdl"] }
+hp2-wgpu = { workspace = true, features = ["sdl"] }
+hp2-bootstrap-paths.workspace = true
+libc.workspace = true
+log.workspace = true

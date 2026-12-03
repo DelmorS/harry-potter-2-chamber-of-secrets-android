@@ -165,6 +165,11 @@ pub(crate) unsafe fn level_url(access: CoreAccess<'_>, actor: *mut AActor, out: 
             let mut value = crate::url_owner::UrlOwner::string(access, &defaults, url, false)?;
             let previous = out.cast::<TArrayRaw>().read_unaligned();
             out.cast::<TArrayRaw>().write_unaligned(value);
+            if std::env::var_os("HP2_TRACE_ALL").is_some() {
+                let shown = out.cast::<TArrayRaw>().read_unaligned();
+                let text: String = if shown.data.is_null() { String::new() } else { std::slice::from_raw_parts(shown.data.cast::<u32>(), (shown.num.max(1) - 1) as usize).iter().filter_map(|&c| char::from_u32(c)).collect() };
+                eprintln!("HP2_LOCALURL num={} text={text:?}", shown.num);
+            }
             value = previous;
             access.destroy_owned_fstring(&raw mut value)
         }

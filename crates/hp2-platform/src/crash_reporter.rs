@@ -350,13 +350,13 @@ unsafe fn context_pc(context: *mut c_void) -> usize {
         {
             (*(*context.cast::<libc::ucontext_t>()).uc_mcontext).__ss.__pc as usize
         }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64"))]
         {
             (*context.cast::<libc::ucontext_t>()).uc_mcontext.pc as usize
         }
         #[cfg(not(any(
             all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "aarch64")
+            all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64")
         )))]
         {
             0
@@ -367,7 +367,7 @@ unsafe fn context_pc(context: *mut c_void) -> usize {
 /// Records the main image's runtime load base and path via `dladdr`, so
 /// offline `atos -o <image_path> -l <image_base> <frame>` resolves the
 /// report's hex frames without guessing the ASLR slide.
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+#[cfg(any(target_os = "macos", target_os = "android", all(target_os = "linux", target_env = "gnu")))]
 fn capture_image_info() {
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
     // SAFETY: a function pointer is a valid dladdr subject; Dl_info is a
@@ -384,7 +384,7 @@ fn capture_image_info() {
     }
 }
 
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(not(any(target_os = "macos", target_os = "android", all(target_os = "linux", target_env = "gnu"))))]
 fn capture_image_info() {}
 
 fn write_fd(fd: c_int, bytes: *const u8, len: usize) {

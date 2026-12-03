@@ -7,7 +7,7 @@ use hp2_core::{core_access::{CoreAccess, RuntimeError, RuntimeResult}, name_owne
 use std::ffi::c_void;
 
 unsafe fn loaded(access: CoreAccess<'_>, name: &str) -> RuntimeResult<Option<*mut UClass>> {
-    Ok(unsafe { access.find_object_by_name(access.native_class("Core.Class")?, &name.chars().map(u32::from).collect::<Vec<_>>())? }.map(|p| p.cast()))
+    unsafe { crate::ui_host::find_class(access, name) }
 }
 unsafe fn field(access: CoreAccess<'_>, owner: *mut UStruct, name: &str, kind: &str) -> RuntimeResult<*mut UProperty> {
     let p = unsafe { access.find_field(owner, access.intern_str(name, FindName::Find)?, access.native_class(kind)?) }.cast::<UProperty>();
@@ -40,6 +40,9 @@ unsafe fn compatible(access: CoreAccess<'_>, a: *mut UFunction, b: *mut UFunctio
 }
 /// The returned guard is scoped to one Draw call, before package shutdown.
 pub(crate) unsafe fn install(access: CoreAccess<'_>, viewport: *mut UViewport) -> RuntimeResult<Option<impl Drop + '_>> {
+    // The popup only exists in the options menu; the scan below walks every object, so skip it
+    // during gameplay (it cost ~3% of every frame on Android).
+    if !hp2_platform::game_controller::menu_mode() { return Ok(None); }
     let Some(page_class) = (unsafe { loaded(access, "HGame.FESoundVideoPage")? }) else { return Ok(None); };
     let Some(root_class) = (unsafe { loaded(access, "UWindow.UWindowRootWindow")? }) else { return Ok(None); };
     let Some(combo_class) = (unsafe { loaded(access, "UWindow.UWindowComboControl")? }) else { return Ok(None); };

@@ -49,6 +49,41 @@ unsafe fn xy(a: CoreAccess<'_>, receiver: *mut UObject, name: &str, canvas: *mut
     }
 }
 
+/// Retail scales the challenge HUD by `SizeX / 640` only, so on a wide canvas (phones) the
+/// hourglass is far larger than the height-limited HUD around it. Same cap as the duel spell
+/// selector: the factor that shrinks the width scale to `min(width/640, height/480)`; exactly 1
+/// on 4:3 and taller canvases, so those stay identical to retail.
+fn wide_fit(size_x: i32, size_y: i32) -> f32 {
+    if size_x <= 0 || size_y <= 0 { return 1.; }
+    ((size_y as f32 / 480.) / (size_x as f32 / 640.)).min(1.)
+}
+
+/// Re-anchors a script-computed top-centre position (`SizeX/2 - w*s`, `n*s`) to the fitted scale.
+fn fit_position(icon: (i32, i32), size_x: i32, fit: f32) -> (i32, i32) {
+    let half = (size_x / 2) as f32;
+    ((half - (half - icon.0 as f32) * fit) as i32, (icon.1 as f32 * fit) as i32)
+}
+
+/// `GetScoreFont` picks the font by canvas width alone; with the plaque shrunk by `fit` that
+/// font overflows it. Picks the tallest console font no taller than the script font times
+/// `fit` (the smallest one when none is), so the digits keep their retail proportion.
+unsafe fn fitted_font(a: CoreAccess<'_>, receiver: *mut UObject, canvas: *mut UObject, font: *mut UObject, fit: f32) -> RuntimeResult<*mut UObject> {
+    unsafe {
+        let target = paint::measure(a, canvas, "0")?.1 * fit * 1.05;
+        let mut best: Option<(f32, *mut UObject)> = None;
+        let mut smallest: Option<(f32, *mut UObject)> = None;
+        for candidate in player_fonts(a, object(a, receiver, "PlayerHarry")?)? {
+            if !live(a, candidate) { continue; }
+            paint::set_font(a, canvas, candidate)?;
+            let height = paint::measure(a, canvas, "0")?.1;
+            if height <= 0. { continue; }
+            if height <= target && best.is_none_or(|(h, _)| height > h) { best = Some((height, candidate)); }
+            if smallest.is_none_or(|(h, _)| height < h) { smallest = Some((height, candidate)); }
+        }
+        Ok(best.or(smallest).map_or(font, |(_, f)| f))
+    }
+}
+
 fn anchor(icon: (i32, i32), midpoint: (i32, i32), scale: f32, text: (f32, f32)) -> (f32, f32) {
     (icon.0 as f32 + midpoint.0 as f32 * scale - text.0 / 2., icon.1 as f32 + midpoint.1 as f32 * scale - text.1 / 2.)
 }
@@ -81,8 +116,10 @@ unsafe fn admit_score(a: CoreAccess<'_>, receiver: *mut UObject, canvas: *mut UO
 unsafe fn draw_score(a: CoreAccess<'_>, receiver: *mut UObject, canvas: *mut UObject) -> RuntimeResult<()> {
     // SAFETY: callback order follows the retail presentation leaf, including each text callback after measurement.
     unsafe {
-        let scale = paint::scale(a, receiver, canvas)?;
-        let icon = xy(a, receiver, "GetScorePosition", canvas)?;
+        let size_x = int_of(a, canvas, "SizeX")?;
+        let fit = wide_fit(size_x, int_of(a, canvas, "SizeY")?);
+        let scale = paint::scale(a, receiver, canvas)? * fit;
+        let icon = fit_position(xy(a, receiver, "GetScorePosition", canvas)?, size_x, fit);
         paint::validate_canvas(a, canvas)?;
         paint::set_pos(a, canvas, icon.0 as f32, icon.1 as f32)?;
         let mut texture = ptr::null_mut::<UObject>();
@@ -106,6 +143,7 @@ unsafe fn draw_score(a: CoreAccess<'_>, receiver: *mut UObject, canvas: *mut UOb
         paint::validate_canvas(a, canvas)?;
         if !live(a, font) { return Err(RuntimeError::new("Challenge score font unavailable")); }
         paint::set_font(a, canvas, font)?;
+        if fit < 1. { paint::set_font(a, canvas, fitted_font(a, receiver, canvas, font, fit)?)?; }
         let measured = paint::measure(a, canvas, &current)?;
         let midpoint = xy(a, receiver, "GetCurrScoreTextXY", canvas)?;
         paint::validate_canvas(a, canvas)?;
@@ -194,7 +232,8 @@ unsafe fn draw_points(a: CoreAccess<'_>, receiver: *mut UObject, canvas: *mut UO
     // SAFETY: the full composition was admitted before the first callback. Each
     // child/resource is reread at its original use, not cached across script calls.
     unsafe {
-        let scale = paint::scale(a, receiver, canvas)?;
+        let fit = wide_fit(int_of(a, canvas, "SizeX")?, int_of(a, canvas, "SizeY")?);
+        let scale = paint::scale(a, receiver, canvas)? * fit;
         paint::validate_canvas(a, canvas)?;
         let half_width = int_of(a, canvas, "SizeX")? / 2;
         let icon_half_width = dimension(a, receiver, "siGryffPts", "GetHudIconUSize")? / 2;
@@ -257,4 +296,9 @@ pub(super) unsafe fn install(a: CoreAccess<'_>) -> RuntimeResult<Option<impl Dro
 pub(super) fn assert_view() {
     assert_eq!(anchor((255, 3), (32, 65), 641_f32 / 640., (13., 17.)), (280.55, 59.601562));
     assert_eq!(anchor((-20, 3), (-10, 0), 1.25, (15., 17.)), (-40., -5.5));
+    assert_eq!(wide_fit(640, 480), 1.);
+    assert_eq!(wide_fit(1024, 1024), 1.);
+    assert!((wide_fit(2659, 1061) - 0.5321).abs() < 1e-3);
+    assert_eq!(fit_position((1000, 20), 2000, 0.5), (1000, 10));
+    assert_eq!(fit_position((800, 20), 2000, 0.5), (900, 10));
 }

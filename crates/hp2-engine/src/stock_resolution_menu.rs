@@ -6,7 +6,7 @@ use hp2_abi::engine::generated::{TArrayRaw, UClass, UConsole, UFunction, UObject
 use hp2_core::{core_access::{CoreAccess, RuntimeError, RuntimeResult}, name_owner::FindName};
 
 unsafe fn class(access: CoreAccess<'_>, path: &str) -> RuntimeResult<Option<*mut UClass>> {
-    Ok(unsafe { access.find_object_by_name(access.native_class("Core.Class")?, &path.chars().map(u32::from).collect::<Vec<_>>())? }.map(|p| p.cast()))
+    unsafe { crate::ui_host::find_class(access, path) }
 }
 unsafe fn field(access: CoreAccess<'_>, structure: *mut UStruct, size: usize, name: &str, kind: &str, width: usize, param: bool) -> RuntimeResult<*mut UProperty> {
     let p = unsafe { access.find_field(structure, access.intern_str(name, FindName::Find)?, access.native_class(kind)?) }.cast::<UProperty>();

@@ -20,6 +20,7 @@ const SECTION: &str = "SDLDrv.SDLClient";
 const KEY_FULLSCREEN_MODE: &str = "FullscreenMode";
 const KEY_DISPLAY: &str = "Display";
 const KEY_HUD_SCALE: &str = "HudScale";
+const KEY_UI_MARGIN: &str = "UiMargin";
 
 /// Smallest and largest accepted HUD size, in percent.
 pub(crate) const HUD_SCALE_MIN_PERCENT: f32 = 50.0;
@@ -199,6 +200,26 @@ pub(crate) fn hud_scale(access: CoreAccess<'_>) -> f32 {
     let scale = hud_scale_percent(access) / 100.0;
     HUD_SCALE.store(scale.to_bits(), Ordering::Relaxed);
     scale
+}
+
+// ---- UiMargin ----------------------------------------------------------------------------
+
+/// Persisted interface margin in percent of the screen height (`hp2_platform::safe_area`).
+pub(crate) fn ui_margin_percent(access: CoreAccess<'_>) -> f32 {
+    use hp2_platform::safe_area;
+    if let Some(percent) = safe_area::loaded_percent() { return percent; }
+    let percent = read_text(access, KEY_UI_MARGIN).and_then(|text| text.parse::<f32>().ok()).map_or(safe_area::DEFAULT_PERCENT, safe_area::clamp);
+    safe_area::set_percent(percent);
+    percent
+}
+
+/// Saves the interface margin and applies it to the next frame.
+pub(crate) fn set_ui_margin_percent(access: CoreAccess<'_>, percent: f32) -> RuntimeResult<()> {
+    if !percent.is_finite() { return Err(RuntimeError::new("UiMargin must be a finite percentage")); }
+    let percent = hp2_platform::safe_area::clamp(percent);
+    write_texts(access, &[(KEY_UI_MARGIN, format_percent(percent))])?;
+    hp2_platform::safe_area::set_percent(percent);
+    Ok(())
 }
 
 #[cfg(test)]

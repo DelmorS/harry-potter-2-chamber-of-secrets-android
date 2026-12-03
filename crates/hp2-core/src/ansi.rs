@@ -25,13 +25,14 @@ use std::ptr::{null, null_mut};
 /// Signed on macOS arm64 and Linux x86_64, unsigned on Linux aarch64 (AAPCS64).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub type Tchar = i32;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "android", target_arch = "aarch64")))]
 pub type Tchar = i32;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub type Tchar = u32;
 #[cfg(not(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "android", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "aarch64"),
 )))]
 compile_error!("hp2-core ansi: no host wchar_t TCHAR mapping for this target (UnGnuG.h)");
@@ -282,7 +283,8 @@ mod pure_ansi_tests {
         let above = [0x100 as Tchar, 0 as Tchar];
         #[cfg(any(
             all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "android", target_arch = "aarch64")
         ))]
         let negative = [-1 as Tchar, 0 as Tchar];
         // SAFETY: each array is a valid NUL-terminated TCHAR string.
@@ -292,7 +294,8 @@ mod pure_ansi_tests {
             assert!(!is_pure_ansi(above.as_ptr()));
             #[cfg(any(
                 all(target_os = "macos", target_arch = "aarch64"),
-                all(target_os = "linux", target_arch = "x86_64")
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "android", target_arch = "aarch64")
             ))]
             assert!(!is_pure_ansi(negative.as_ptr()));
         }

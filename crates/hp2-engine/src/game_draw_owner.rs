@@ -544,8 +544,29 @@ impl crate::game_tick::draw::DrawOps for CoreDrawOps<'_> {
         canvas: *mut std::ffi::c_void,
     ) -> RuntimeResult<()> {
         let scale = crate::display_options::hud_scale(self.access);
-        crate::canvas_text::with_hud_text_scale(scale, || unsafe {
-            actor_canvas_event(self.access, actor.cast(), canvas.cast(), "PostRender")
+        // Interface margin: while the gameplay HUD draws, every tile is shrunk towards the
+        // screen centre (scripts set their own canvas origin, so the canvas cannot be inset).
+        // Menus (mouse hit tests use screen coordinates) and cutscenes (full-width letterbox)
+        // keep the whole screen.
+        let margin = crate::display_options::ui_margin_percent(self.access);
+        let mut inset = None;
+        if margin > 0.0 && !canvas.is_null()
+            && !hp2_platform::game_controller::menu_mode()
+            && !hp2_platform::touch_controls::reported_scene().cutscene
+        {
+            use crate::game_tick as gt;
+            let (w, h) = unsafe { (gt::canvas_size_x(canvas) as f32, gt::canvas_size_y(canvas) as f32) };
+            let m = hp2_platform::safe_area::margin_px(h);
+            if w > 4.0 * m && h > 4.0 * m {
+                inset = Some([w * 0.5, h * 0.5, ((w - 2.0 * m) / w).min((h - 2.0 * m) / h)]);
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| eprintln!("HUD: interface margin {margin}% active ({w}x{h}, {m}px)"));
+            }
+        }
+        crate::render_device_owner::with_ui_inset(inset, || {
+            crate::canvas_text::with_hud_text_scale(scale, || unsafe {
+                actor_canvas_event(self.access, actor.cast(), canvas.cast(), "PostRender")
+            })
         })
     }
 
@@ -586,9 +607,43 @@ impl crate::game_tick::draw::DrawOps for CoreDrawOps<'_> {
         let frame = frame.cast::<hp2_abi::engine::generated::FSceneNode>();
         let user_scale = unsafe { viewport_ui_scale(viewport.cast())? };
         let scale = unsafe { crate::game_tick::get_console_ui_scale((*frame).fx, (*frame).fy, user_scale) };
-        crate::canvas_text::with_console_text_scale(scale, || unsafe {
+        let result = crate::canvas_text::with_console_text_scale(scale, || unsafe {
             crate::console_owner::event_post_render(self.access, console.cast(), canvas)
-        })
+        });
+        // Same region as `game_tick::draw::console_block` (full frame = fx x fy).
+        let (fx, fy) = unsafe { ((*frame).fx, (*frame).fy) };
+        let offset = (((fx - fx.min(640.0 * scale)) * 0.5).max(0.0), ((fy - fy.min(480.0 * scale)) * 0.5).max(0.0));
+        if let Err(error) = unsafe { crate::ui_hud::restore_vendor_pointer(self.access, console.cast(), offset) } {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| eprintln!("vendor pointer: {error:?}"));
+        }
+        // The console draws inside a centred 4:3 region; the touch controls use the whole viewport.
+        if hp2_platform::touch_controls::enabled() || crate::start_menu::visible() {
+            use crate::game_tick as gt;
+            let c = canvas.cast::<std::ffi::c_void>();
+            let (fx, fy) = unsafe { ((*frame).fx, (*frame).fy) };
+            unsafe {
+                let saved = (gt::canvas_org_x(c), gt::canvas_org_y(c), gt::canvas_clip_x(c), gt::canvas_clip_y(c), gt::canvas_size_x(c), gt::canvas_size_y(c));
+                gt::set_canvas_org_x(c, 0.0); gt::set_canvas_org_y(c, 0.0);
+                gt::set_canvas_clip_x(c, fx); gt::set_canvas_clip_y(c, fy);
+                gt::set_canvas_size_x(c, fx as i32); gt::set_canvas_size_y(c, fy as i32);
+                if let Err(error) = crate::ui_hud::paint_touch_controls(self.access, console.cast(), c.cast()) {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| eprintln!("touch controls: {error:?}"));
+                }
+                if crate::start_menu::visible() {
+                    let painted = crate::start_menu::paint(self.access, console.cast(), c.cast(), fx, fy, scale);
+                    if let Err(error) = painted {
+                        static WARNED: std::sync::Once = std::sync::Once::new();
+                        WARNED.call_once(|| eprintln!("start menu: {error:?}"));
+                    }
+                }
+                gt::set_canvas_org_x(c, saved.0); gt::set_canvas_org_y(c, saved.1);
+                gt::set_canvas_clip_x(c, saved.2); gt::set_canvas_clip_y(c, saved.3);
+                gt::set_canvas_size_x(c, saved.4); gt::set_canvas_size_y(c, saved.5);
+            }
+        }
+        result
     }
 
     unsafe fn replay_replaying(&self, engine: *mut std::ffi::c_void) -> RuntimeResult<i32> {

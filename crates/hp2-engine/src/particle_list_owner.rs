@@ -108,17 +108,31 @@ unsafe fn finalize_members(access: CoreAccess<'_>, object: *mut UObject) -> Runt
 }
 
 
+/// Hasher for object addresses: they are already unique, so mixing one multiply is enough
+/// (the default SipHash ran for every particle visited and showed up in profiles).
+#[derive(Default)]
+pub(crate) struct AddressHasher(u64);
+
+impl std::hash::Hasher for AddressHasher {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes { self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15); }
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.0 = (value as u64 ^ (value as u64 >> 29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+pub(crate) type ParticleLists = std::collections::HashMap<usize, ParticleListState, std::hash::BuildHasherDefault<AddressHasher>>;
+
 fn state_mut<'a>(access: CoreAccess<'a>, list: *mut c_void) -> RuntimeResult<std::cell::RefMut<'a, ParticleListState>> {
     if list.is_null() {
         return Err(RuntimeError::new("Null canonical particle-list identity"));
     }
     let engine = access.owner_context::<crate::core_owner::EngineState>()
         .ok_or_else(|| RuntimeError::new("Particle-list operation has no canonical Engine state"))?;
-    let lists = engine.particle_lists.borrow_mut();
-    if !lists.contains_key(&(list as usize)) {
-        return Err(RuntimeError::new("Canonical particle-list state is missing"));
-    }
-    Ok(std::cell::RefMut::map(lists, |entries| entries.get_mut(&(list as usize)).expect("list checked above")))
+    std::cell::RefMut::filter_map(engine.particle_lists.borrow_mut(), |entries| entries.get_mut(&(list as usize)))
+        .map_err(|_| RuntimeError::new("Canonical particle-list state is missing"))
 }
 
 pub(crate) fn start(access: CoreAccess<'_>, list: *mut c_void) -> RuntimeResult<*mut hp2_abi::engine::generated::UParticle> {

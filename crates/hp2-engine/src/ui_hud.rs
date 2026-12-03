@@ -94,27 +94,27 @@ unsafe fn int_of(a: CoreAccess<'_>, o: *mut UObject, name: &str) -> RuntimeResul
 }
 
 /// A HUD canvas: draws in pixels with the canvas' own natives.
-struct CanvasTarget {
-    canvas: *mut UObject,
+pub(crate) struct CanvasTarget {
+    pub(crate) canvas: *mut UObject,
     /// Render style for tiles; `None` keeps the canvas' current style (as `DrawIcon` does).
-    tile_style: Option<u8>,
+    pub(crate) tile_style: Option<u8>,
     /// Font slots: 0 big, 1 medium, 2 small, 3 tiny (the console's localized fonts).
-    fonts: [*mut UObject; 4],
+    pub(crate) fonts: [*mut UObject; 4],
 }
 
 impl CanvasTarget {
-    unsafe fn set_pos(&self, a: CoreAccess<'_>, x: f32, y: f32) -> RuntimeResult<()> {
+    pub(crate) unsafe fn set_pos(&self, a: CoreAccess<'_>, x: f32, y: f32) -> RuntimeResult<()> {
         unsafe {
             set_f32(a, self.canvas, "CurX", x)?;
             set_f32(a, self.canvas, "CurY", y)?;
         }
         Ok(())
     }
-    unsafe fn set_color(&self, a: CoreAccess<'_>, color: [u8; 4]) -> RuntimeResult<()> {
+    pub(crate) unsafe fn set_color(&self, a: CoreAccess<'_>, color: [u8; 4]) -> RuntimeResult<()> {
         unsafe { prop(a, self.canvas, "DrawColor", "Core.StructProperty", 4)?.cast::<[u8; 4]>().write_unaligned(color) };
         Ok(())
     }
-    unsafe fn set_font(&self, a: CoreAccess<'_>, font: Font) -> RuntimeResult<()> {
+    pub(crate) unsafe fn set_font(&self, a: CoreAccess<'_>, font: Font) -> RuntimeResult<()> {
         let slot = match font {
             Font::Slot(n) => usize::from(n).min(3),
             Font::Bold | Font::Heading => 0,
@@ -123,7 +123,7 @@ impl CanvasTarget {
         unsafe { prop(a, self.canvas, "Font", "Core.ObjectProperty", size_of::<*mut UObject>())?.cast::<*mut UObject>().write_unaligned(self.fonts[slot]) };
         Ok(())
     }
-    unsafe fn text_size(&self, a: CoreAccess<'_>, text: &str, font: Font) -> RuntimeResult<(f32, f32)> {
+    pub(crate) unsafe fn text_size(&self, a: CoreAccess<'_>, text: &str, font: Font) -> RuntimeResult<(f32, f32)> {
         unsafe { self.set_font(a, font)? };
         // Canvas natives read their arguments from script bytecode, so call their Rust bodies directly.
         let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
@@ -131,11 +131,11 @@ impl CanvasTarget {
         Ok(size.map_or((0., 0.), |(w, h)| (w as f32, h as f32)))
     }
     /// `ERenderStyle`: 1 normal, 2 masked (what the stock HUD text uses).
-    unsafe fn set_style(&self, a: CoreAccess<'_>, style: u8) -> RuntimeResult<()> {
+    pub(crate) unsafe fn set_style(&self, a: CoreAccess<'_>, style: u8) -> RuntimeResult<()> {
         unsafe { prop(a, self.canvas, "Style", "Core.ByteProperty", 1)?.write(style) };
         Ok(())
     }
-    unsafe fn tile(&self, a: CoreAccess<'_>, tex: *mut UObject, dest: Rect, src: Rect) -> RuntimeResult<()> {
+    pub(crate) unsafe fn tile(&self, a: CoreAccess<'_>, tex: *mut UObject, dest: Rect, src: Rect) -> RuntimeResult<()> {
         unsafe {
             if let Some(style) = self.tile_style {
                 self.set_style(a, style)?;
@@ -188,7 +188,7 @@ impl DrawTarget for CanvasTarget {
 }
 
 /// Saves the canvas state the stock HUD code expects to find unchanged, and restores it.
-struct CanvasState {
+pub(crate) struct CanvasState {
     canvas: *mut UObject,
     font: *mut UObject,
     color: [u8; 4],
@@ -197,7 +197,7 @@ struct CanvasState {
 }
 
 impl CanvasState {
-    unsafe fn save(a: CoreAccess<'_>, canvas: *mut UObject) -> RuntimeResult<Self> {
+    pub(crate) unsafe fn save(a: CoreAccess<'_>, canvas: *mut UObject) -> RuntimeResult<Self> {
         unsafe {
             Ok(Self {
                 canvas,
@@ -208,7 +208,7 @@ impl CanvasState {
             })
         }
     }
-    unsafe fn restore(&self, a: CoreAccess<'_>) -> RuntimeResult<()> {
+    pub(crate) unsafe fn restore(&self, a: CoreAccess<'_>) -> RuntimeResult<()> {
         unsafe {
             prop(a, self.canvas, "Font", "Core.ObjectProperty", size_of::<*mut UObject>())?.cast::<*mut UObject>().write_unaligned(self.font);
             prop(a, self.canvas, "DrawColor", "Core.StructProperty", 4)?.cast::<[u8; 4]>().write_unaligned(self.color);
@@ -218,6 +218,639 @@ impl CanvasState {
         }
         Ok(())
     }
+}
+
+/// Whether the player has no control because a cutscene runs: Harry captured by a cut script (the
+/// same test that draws the top letterbox) or the HUD in cutscene mode. Anything missing reads as
+/// "not a cutscene".
+unsafe fn in_cutscene(a: CoreAccess<'_>, console: *mut UObject) -> bool {
+    unsafe {
+        let viewport = object(a, console, "Viewport").unwrap_or(ptr::null_mut());
+        if !live(a, viewport) { return false; }
+        let player = object(a, viewport, "Actor").unwrap_or(ptr::null_mut());
+        if !live(a, player) { return false; }
+        if read_boolean(a, player, "bIsCaptured").unwrap_or(false) { return true; }
+        let hud = object(a, player, "myHUD").unwrap_or(ptr::null_mut());
+        live(a, hud) && read_boolean(a, hud, "bCutSceneMode").unwrap_or(false)
+    }
+}
+
+/// Which touch layout fits what the player is doing. A spell lesson is `Harry.CurrSpellLesson`
+/// (set by `StartSpellLearning`, cleared by `EndSpellLearning`); a duel is a `SpellSelector`
+/// registered with the HUD (`HPHud.managerSpellSelector`, unregistered when it is destroyed).
+/// Anything missing reads as "no".
+unsafe fn touch_scene(a: CoreAccess<'_>, console: *mut UObject) -> hp2_platform::touch_controls::Scene {
+    unsafe {
+        let mut scene = hp2_platform::touch_controls::Scene { cutscene: in_cutscene(a, console), ..Default::default() };
+        let viewport = object(a, console, "Viewport").unwrap_or(ptr::null_mut());
+        if !live(a, viewport) { return scene; }
+        let player = object(a, viewport, "Actor").unwrap_or(ptr::null_mut());
+        if !live(a, player) { return scene; }
+        let lesson = object(a, player, "CurrSpellLesson").unwrap_or(ptr::null_mut());
+        scene.lesson = live(a, lesson);
+        // Quidditch and the flying lessons possess a `BroomHarry`.
+        scene.broom = crate::ui_host::class_name_of(a, player) == "BroomHarry";
+        let hud = object(a, player, "myHUD").unwrap_or(ptr::null_mut());
+        if live(a, hud) {
+            let selector = object(a, hud, "managerSpellSelector").unwrap_or(ptr::null_mut());
+            scene.duel = live(a, selector);
+        }
+        scene
+    }
+}
+
+/// See [`vendor::restore_full_frame_pointer`]; runs after the console drew in its 4:3 region.
+pub(crate) unsafe fn restore_vendor_pointer(a: CoreAccess<'_>, console: *mut UObject, offset: (f32, f32)) -> RuntimeResult<()> {
+    unsafe { vendor::restore_full_frame_pointer(a, console, offset) }
+}
+
+/// A small white dot with a dark rim where the controller's menu pointer is.
+unsafe fn paint_pad_cursor(a: CoreAccess<'_>, console: *mut UObject, canvas: *mut UObject) -> RuntimeResult<()> {
+    unsafe {
+        let (w, h) = (int_of(a, canvas, "SizeX")? as f32, int_of(a, canvas, "SizeY")? as f32);
+        let (fx, fy) = hp2_platform::input_pump::menu_pointer_fraction();
+        let (cx, cy) = (fx * w, fy * h);
+        let font = |name: &str| object(a, console, name);
+        let fonts = [font("LocalBigFont")?, font("LocalMedFont")?, font("LocalSmallFont")?, font("LocalTinyFont")?];
+        let saved = CanvasState::save(a, canvas)?;
+        let target = CanvasTarget { canvas, tile_style: Some(1), fonts };
+        let result = (|| -> RuntimeResult<()> {
+            let white = find_texture(a, "UWindow.WhiteTexture")?;
+            let r = (h * 0.012).max(4.);
+            for (radius, color) in [(r, [20u8, 20, 30, 255]), (r * 0.7, [255, 255, 255, 255])] {
+                target.set_color(a, color)?;
+                const ROWS: i32 = 10;
+                for row in 0..ROWS {
+                    let t = (row as f32 + 0.5) / ROWS as f32 * 2. - 1.;
+                    let half = (1. - t * t).sqrt() * radius;
+                    let y = cy + (t - 1. / ROWS as f32) * radius;
+                    target.tile(a, white, Rect::new(cx - half, y, half * 2., radius * 2. / ROWS as f32 + 0.5), Rect::new(0., 0., 1., 1.))?;
+                }
+            }
+            Ok(())
+        })();
+        saved.restore(a)?;
+        result
+    }
+}
+
+/// Draws the on-screen touch controls (`hp2_platform::touch_controls`) over the finished HUD.
+/// Layout is in screen-height units, so one canvas pixel step differs per axis on stretched
+/// windows; shapes are squares in screen space after the viewport stretch.
+pub(crate) unsafe fn paint_touch_controls(a: CoreAccess<'_>, console: *mut UObject, canvas: *mut UObject) -> RuntimeResult<()> {
+    if !hp2_platform::touch_controls::enabled() || hp2_platform::overlay_input::capturing() || !live(a, console) || !live(a, canvas) {
+        return Ok(());
+    }
+    // Menus, the folio and other UWindow pages use the plain pointer instead. The game hides
+    // its cursor on a touch screen, so a pad-driven pointer gets a small dot.
+    if hp2_platform::game_controller::menu_mode() {
+        if hp2_platform::game_controller::in_use() {
+            unsafe { paint_pad_cursor(a, console, canvas)? };
+        }
+        return Ok(());
+    }
+    hp2_platform::touch_controls::request_scene(unsafe { touch_scene(a, console) });
+    // Playing with a game controller hides the buttons until the screen is touched again.
+    if hp2_platform::game_controller::in_use() { return Ok(()); }
+    let items = hp2_platform::touch_controls::overlay();
+    let aspect = hp2_platform::touch_controls::aspect();
+    unsafe {
+        let (w, h) = (int_of(a, canvas, "SizeX")? as f32, int_of(a, canvas, "SizeY")? as f32);
+        let font = |name: &str| object(a, console, name);
+        let fonts = [font("LocalBigFont")?, font("LocalMedFont")?, font("LocalSmallFont")?, font("LocalTinyFont")?];
+        let saved = CanvasState::save(a, canvas)?;
+        // Translucent style adds the colour, so dim colours read as a faint overlay.
+        let target = CanvasTarget { canvas, tile_style: Some(3), fonts };
+        // One tile per control from a pre-drawn atlas; per-row tiles (below) cost ~700 DrawTile
+        // calls a frame, about a tenth of the game thread on a phone.
+        if let Some(atlas) = touch_atlas::texture(a) {
+            let result = (|| -> RuntimeResult<()> {
+                target.set_color(a, [255, 255, 255, 255])?;
+                let cell = touch_atlas::CELL as f32;
+                let scale = cell / 2. / touch_atlas::RADIUS;
+                for item in &items {
+                    let (cx, cy) = (item.x / aspect * w, item.y * h);
+                    let (rx, ry) = (item.r / aspect * w * scale, item.r * h * scale);
+                    let column = touch_atlas::LABELS.iter().position(|l| *l == item.label).unwrap_or(0);
+                    let (sx, sy) = touch_atlas::origin(column * 2 + usize::from(item.pressed));
+                    target.tile(a, atlas, Rect::new(cx - rx, cy - ry, rx * 2., ry * 2.), Rect::new(sx, sy, cell, cell))?;
+                    if let Some((kx, ky)) = item.knob {
+                        let (kx, ky) = (kx / aspect * w, ky * h);
+                        let (kr, kry) = (rx * 0.42, ry * 0.42);
+                        let (sx, sy) = touch_atlas::origin(touch_atlas::KNOB);
+                        target.tile(a, atlas, Rect::new(kx - kr, ky - kry, kr * 2., kry * 2.), Rect::new(sx, sy, cell, cell))?;
+                    }
+                }
+                Ok(())
+            })();
+            saved.restore(a)?;
+            return result;
+        }
+        let result = (|| -> RuntimeResult<()> {
+            let white = find_texture(a, "UWindow.WhiteTexture")?;
+            let fill = |rect: Rect, color: [u8; 4]| -> RuntimeResult<()> {
+                if rect.w <= 0. || rect.h <= 0. { return Ok(()); }
+                target.set_color(a, color)?;
+                target.tile(a, white, rect, Rect::new(0., 0., 1., 1.))
+            };
+            // Horizontal spans of an ellipse; `hole` leaves a ring.
+            let disc = |cx: f32, cy: f32, rx: f32, ry: f32, hole: f32, color: [u8; 4]| -> RuntimeResult<()> {
+                const ROWS: i32 = 22;
+                for row in 0..ROWS {
+                    let t = (row as f32 + 0.5) / ROWS as f32 * 2. - 1.;
+                    let half = (1. - t * t).sqrt() * rx;
+                    let inner = if hole > 0. { (1. - (t / hole).powi(2)).max(0.).sqrt() * rx * hole } else { 0. };
+                    let y = cy + (t - 1. / ROWS as f32) * ry;
+                    let height = ry * 2. / ROWS as f32 + 0.5;
+                    if inner > 0. {
+                        fill(Rect::new(cx - half, y, half - inner, height), color)?;
+                        fill(Rect::new(cx + inner, y, half - inner, height), color)?;
+                    } else {
+                        fill(Rect::new(cx - half, y, half * 2., height), color)?;
+                    }
+                }
+                Ok(())
+            };
+            for item in &items {
+                let (cx, cy) = (item.x / aspect * w, item.y * h);
+                let (rx, ry) = (item.r / aspect * w, item.r * h);
+                let on = item.pressed;
+                disc(cx, cy, rx, ry, 0., if on { [70, 70, 110, 255] } else { [22, 22, 32, 255] })?;
+                disc(cx, cy, rx, ry, 0.92, if on { [190, 190, 255, 255] } else { [110, 110, 140, 255] })?;
+                if let Some((kx, ky)) = item.knob {
+                    let (kx, ky) = (kx / aspect * w, ky * h);
+                    disc(kx, ky, rx * 0.42, ry * 0.42, 0., [120, 120, 170, 255])?;
+                } else if item.label.is_empty() {
+                    disc(cx, cy, rx * 0.2, ry * 0.2, 0., [60, 60, 85, 255])?;
+                }
+                if let Some(rows) = touch_icon(item.label) {
+                    let (cols, lines) = (rows[0].len() as f32, rows.len() as f32);
+                    let cell_x = rx * 1.15 / cols;
+                    let cell_y = ry * 1.15 / lines;
+                    let (x0, y0) = (cx - cols * cell_x / 2., cy - lines * cell_y / 2.);
+                    let color = if on { [255, 255, 255, 255] } else { [215, 215, 240, 255] };
+                    for (ry_i, line) in rows.iter().enumerate() {
+                        let bytes = line.as_bytes();
+                        let mut c = 0;
+                        while c < bytes.len() {
+                            if bytes[c] != b'#' { c += 1; continue; }
+                            let start = c;
+                            while c < bytes.len() && bytes[c] == b'#' { c += 1; }
+                            fill(Rect::new(x0 + start as f32 * cell_x, y0 + ry_i as f32 * cell_y, (c - start) as f32 * cell_x + 0.5, cell_y + 0.5), color)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        saved.restore(a)?;
+        result
+    }
+}
+
+/// The touch controls pre-drawn into one texture: row 0 idle, row 1 pressed, one column per
+/// label (column 0 is the stick base), and the stick knob at row 2, column 0. Built once as a
+/// 24-bit BMP in the private files dir and imported like the game's own `CreateTextureFromBMP`;
+/// `None` (and the per-row fallback) if that fails.
+mod touch_atlas {
+    use super::*;
+
+    /// 256 texels per button: the large CAST button is ~300 px across on a phone.
+    pub(super) const CELL: u32 = 256;
+    /// Button radius inside its cell, in texels (the rest is antialiasing margin).
+    pub(super) const RADIUS: f32 = 122.;
+    pub(super) const LABELS: [&str; 13] = ["", "CAST", "JUMP", "SPELL", "POTION", "MAP", "SKIP", "II", "UP", "DOWN", "LEFT", "RIGHT", "GRAB"];
+    /// 8 x 4 cells (2048 x 1024, power of two): 26 button cells and the knob.
+    const WIDTH: u32 = CELL * 8;
+    const HEIGHT: u32 = CELL * 4;
+
+    thread_local! {
+        /// (object, index) of the imported texture, or (0, -1) after a failed import.
+        static TEXTURE: std::cell::Cell<(usize, i32)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    pub(super) fn texture(a: CoreAccess<'_>) -> Option<*mut UObject> {
+        let (object, index) = TEXTURE.with(std::cell::Cell::get);
+        if index < 0 {
+            return None;
+        }
+        if object != 0 && a.object_at(index) == object as *mut UObject {
+            return Some(object as *mut UObject);
+        }
+        let built = unsafe { import(a) };
+        if let Err(error) = &built {
+            eprintln!("HP2_TOUCH atlas unavailable: {error:?}");
+        }
+        let texture = built.ok().filter(|t| !t.is_null());
+        TEXTURE.with(|cell| cell.set(texture.map_or((0, -1), |t| (t as usize, unsafe { (*t).index }))));
+        texture
+    }
+
+    unsafe fn import(a: CoreAccess<'_>) -> RuntimeResult<*mut UObject> {
+        let dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let path = dir.join("hp2_touch_atlas.bmp");
+        std::fs::write(&path, bmp(&pixels())).map_err(|e| RuntimeError::new(&format!("touch atlas write: {e}")))?;
+        let fstring = |text: &str| -> Vec<u32> { text.chars().map(u32::from).chain([0]).collect() };
+        let mut name = fstring("HP2TouchAtlas");
+        let mut file = fstring(&path.to_string_lossy());
+        let array = |units: &mut Vec<u32>| hp2_abi::engine::generated::TArrayRaw { data: units.as_mut_ptr().cast(), num: units.len() as i32, max: units.len() as i32 };
+        let (name_array, file_array) = (array(&mut name), array(&mut file));
+        let texture = unsafe { crate::texture_owner::image::from_bmp(a, &name_array, &file_array)? };
+        if !texture.is_null() {
+            unsafe { a.add_root(texture) };
+        }
+        Ok(texture)
+    }
+
+    /// Top-left texel of atlas cell `index`: label `i` idle is `2 * i`, pressed `2 * i + 1`, the
+    /// stick knob is [`KNOB`].
+    pub(super) fn origin(index: usize) -> (f32, f32) {
+        let columns = (WIDTH / CELL) as usize;
+        (((index % columns) as u32 * CELL) as f32, ((index / columns) as u32 * CELL) as f32)
+    }
+    pub(super) const KNOB: usize = LABELS.len() * 2;
+
+    /// Row-major RGB, top row first. The atlas is drawn with the translucent (additive) style,
+    /// so black is transparent and every colour brightens the scene below: fills stay dark.
+    fn pixels() -> Vec<[u8; 3]> {
+        let mut image = vec![[0u8; 3]; (WIDTH * HEIGHT) as usize];
+        let mut cell = |index: usize, shade: &dyn Fn(f32, f32) -> [f32; 3]| {
+            let (ox, oy) = origin(index);
+            let half = CELL as f32 / 2.;
+            for y in 0..CELL {
+                for x in 0..CELL {
+                    // Centre of the texel in radius units (u right, v down).
+                    let u = (x as f32 + 0.5 - half) / RADIUS;
+                    let v = (y as f32 + 0.5 - half) / RADIUS;
+                    let c = shade(u, v);
+                    let out = &mut image[((oy as u32 + y) * WIDTH + ox as u32 + x) as usize];
+                    for i in 0..3 { out[i] = c[i].round().clamp(0., 255.) as u8; }
+                }
+            }
+        };
+        for (column, label) in LABELS.iter().enumerate() {
+            for on in [false, true] {
+                cell(column * 2 + usize::from(on), &|u, v| button(label, on, u, v));
+            }
+        }
+        cell(KNOB, &knob);
+        image
+    }
+
+    /// Coverage (0..1) of a shape with signed distance `d` (radius units), antialiased over a texel.
+    fn cover(d: f32) -> f32 {
+        (0.5 - d * RADIUS).clamp(0., 1.)
+    }
+
+    fn mix(c: &mut [f32; 3], color: [f32; 3], amount: f32) {
+        for i in 0..3 { c[i] += color[i] * amount; }
+    }
+
+    fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+    }
+
+    /// A round glass button: a dark fill that lightens towards the rim, a soft highlight at the
+    /// top, a crisp rim and the glyph with a faint glow.
+    fn button(label: &str, on: bool, u: f32, v: f32) -> [f32; 3] {
+        let r = u.hypot(v);
+        let disc = cover(r - 1.);
+        let mut c = [0f32; 3];
+        if disc <= 0. { return c; }
+        let (centre, edge) = if on { ([46., 50., 92.], [70., 76., 130.]) } else { ([10., 11., 20.], [26., 28., 48.]) };
+        mix(&mut c, lerp3(centre, edge, r * r), disc);
+        // Highlight: a soft ellipse in the upper part, as if lit from above.
+        let hl = 1. - ((u / 0.75).powi(2) + ((v + 0.52) / 0.34).powi(2)).sqrt();
+        if hl > 0. { mix(&mut c, if on { [40., 42., 70.] } else { [22., 23., 36.] }, hl.powf(1.5) * disc); }
+        // Rim: a bright ring with a thin dark gap inside it.
+        let rim = cover((r - 0.955).abs() - 0.035);
+        mix(&mut c, if on { [190., 200., 255.] } else { [118., 124., 168.] }, rim);
+        if on {
+            let glow = (1. - ((r - 0.955).abs() / 0.12)).clamp(0., 1.);
+            mix(&mut c, [40., 46., 90.], glow * glow * disc);
+        }
+        if label.is_empty() {
+            // Stick base: four small direction marks near the rim.
+            mix(&mut c, [70., 74., 110.], cover(direction_marks(u, v)));
+            return c;
+        }
+        if label == "CAST" {
+            // CAST can be held and dragged to aim: the same marks as the stick base.
+            mix(&mut c, if on { [120., 128., 190.] } else { [70., 74., 110.] }, cover(direction_marks(u, v)));
+        }
+        let d = glyph(label, u, v);
+        let ink = cover(d);
+        let halo = (1. - (d / 0.12).clamp(0., 1.)).powi(2) * (1. - ink);
+        mix(&mut c, if on { [70., 76., 140.] } else { [36., 38., 70.] }, halo);
+        mix(&mut c, if on { [255., 255., 255.] } else { [222., 226., 245.] }, ink);
+        c
+    }
+
+    /// Four small triangles near the rim, one pointing outwards along each axis.
+    fn direction_marks(u: f32, v: f32) -> f32 {
+        (0..4).map(|k| {
+            let (s, co) = (k as f32 * std::f32::consts::FRAC_PI_2).sin_cos();
+            let (pu, pv) = (u * co + v * s, -u * s + v * co);
+            tri(pu, pv, (0., -0.86), (0.09, -0.74), (-0.09, -0.74))
+        }).fold(f32::MAX, f32::min)
+    }
+
+    fn knob(u: f32, v: f32) -> [f32; 3] {
+        let r = u.hypot(v);
+        let disc = cover(r - 1.);
+        let mut c = lerp3([150., 154., 210.], [84., 88., 140.], r * r);
+        for x in &mut c { *x *= disc; }
+        let hl = 1. - ((u / 0.6).powi(2) + ((v + 0.45) / 0.3).powi(2)).sqrt();
+        if hl > 0. { mix(&mut c, [50., 50., 70.], hl.powf(1.5)); }
+        mix(&mut c, [70., 72., 100.], cover((r - 0.94).abs() - 0.05));
+        c
+    }
+
+    /// Signed distance (radius units, negative inside) of the glyph of `label`.
+    fn glyph(label: &str, u: f32, v: f32) -> f32 {
+        match label {
+            "CAST" => {
+                // A wand with a four-pointed sparkle at its tip, handle bottom right.
+                let u = -u;
+                let stick = capsule(u, v, (-0.44, 0.44), (0.10, -0.10), 0.05);
+                let handle = capsule(u, v, (-0.44, 0.44), (-0.22, 0.22), 0.085);
+                let sparkle = star(u - 0.27, -(v + 0.27), 0.30, 4, 3.6);
+                stick.min(handle).min(sparkle)
+            }
+            "JUMP" => {
+                // Two stacked chevrons.
+                let chevron = |y: f32| capsule(u, v, (-0.32, y + 0.17), (0., y - 0.15), 0.075)
+                    .min(capsule(u, v, (0., y - 0.15), (0.32, y + 0.17), 0.075));
+                chevron(-0.12).min(chevron(0.22))
+            }
+            "SPELL" => star(u, -(v - 0.04), 0.52, 5, 3.0) - 0.02,
+            "POTION" => {
+                // Flask outline with liquid in the lower half of the bulb.
+                let bulb = (u.hypot(v - 0.17) - 0.34).min(rbox(u, v + 0.20, 0.10, 0.17, 0.0));
+                let rim = rbox(u, v + 0.41, 0.16, 0.05, 0.03);
+                let outline = bulb.abs() - 0.045;
+                let liquid = (u.hypot(v - 0.17) - 0.24).max(0.1 - v);
+                outline.min(rim).min(liquid)
+            }
+            "MAP" => {
+                // A map folded in three panels.
+                let xs = [-0.5, -0.167, 0.167, 0.5];
+                let tops = [-0.30, -0.40, -0.30, -0.40];
+                (0..3).map(|i| {
+                    let (x0, x1, t0, t1) = (xs[i], xs[i + 1], tops[i], tops[i + 1]);
+                    polygon(u, v, &[(x0, t0), (x1, t1), (x1, t1 + 0.70), (x0, t0 + 0.70)]) + 0.022
+                }).fold(f32::MAX, f32::min)
+            }
+            "SKIP" => {
+                let a = tri(u, v, (-0.50, -0.30), (-0.08, 0.), (-0.50, 0.30));
+                let b = tri(u, v, (-0.10, -0.30), (0.32, 0.), (-0.10, 0.30));
+                let bar = rbox(u - 0.42, v, 0.06, 0.30, 0.02);
+                a.min(b).min(bar) - 0.015
+            }
+            "II" => rbox(u - 0.17, v, 0.085, 0.34, 0.04).min(rbox(u + 0.17, v, 0.085, 0.34, 0.04)),
+            "GRAB" => {
+                // An open hand: palm, four fingers and the thumb out to the left.
+                let palm = rbox(u + 0.01, v - 0.17, 0.235, 0.21, 0.09);
+                let fingers = [(-0.175, -0.33), (-0.06, -0.45), (0.06, -0.43), (0.175, -0.31)]
+                    .iter()
+                    .map(|&(x, top)| capsule(u, v, (x, 0.05), (x, top), 0.052))
+                    .fold(f32::MAX, f32::min);
+                let thumb = capsule(u, v, (-0.20, 0.18), (-0.43, -0.04), 0.06);
+                palm.min(fingers).min(thumb)
+            }
+            "UP" => arrow(u, v),
+            "DOWN" => arrow(u, -v),
+            "LEFT" => arrow(v, u),
+            "RIGHT" => arrow(v, -u),
+            _ => f32::MAX,
+        }
+    }
+
+    /// An arrow pointing up (towards negative v).
+    fn arrow(u: f32, v: f32) -> f32 {
+        let head = tri(u, v, (0., -0.52), (0.44, -0.04), (-0.44, -0.04));
+        let shaft = rbox(u, v - 0.20, 0.15, 0.27, 0.03);
+        head.min(shaft) - 0.02
+    }
+
+    fn capsule(u: f32, v: f32, a: (f32, f32), b: (f32, f32), r: f32) -> f32 {
+        let (pu, pv, bu, bv) = (u - a.0, v - a.1, b.0 - a.0, b.1 - a.1);
+        let h = ((pu * bu + pv * bv) / (bu * bu + bv * bv)).clamp(0., 1.);
+        (pu - bu * h).hypot(pv - bv * h) - r
+    }
+
+    /// Box centred at the origin with half sizes `hx`, `hy` and corner radius `r`.
+    fn rbox(u: f32, v: f32, hx: f32, hy: f32, r: f32) -> f32 {
+        let (dx, dy) = (u.abs() - hx + r, v.abs() - hy + r);
+        dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - r
+    }
+
+    fn tri(u: f32, v: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+        polygon(u, v, &[a, b, c])
+    }
+
+    /// Exact signed distance to a simple polygon (Inigo Quilez).
+    fn polygon(u: f32, v: f32, points: &[(f32, f32)]) -> f32 {
+        let mut d = (u - points[0].0).powi(2) + (v - points[0].1).powi(2);
+        let mut s = 1f32;
+        let mut j = points.len() - 1;
+        for i in 0..points.len() {
+            let (vi, vj) = (points[i], points[j]);
+            let (eu, ev) = (vj.0 - vi.0, vj.1 - vi.1);
+            let (wu, wv) = (u - vi.0, v - vi.1);
+            let h = ((wu * eu + wv * ev) / (eu * eu + ev * ev)).clamp(0., 1.);
+            d = d.min((wu - eu * h).powi(2) + (wv - ev * h).powi(2));
+            let c = [v >= vi.1, v < vj.1, eu * wv > ev * wu];
+            if c.iter().all(|&x| x) || c.iter().all(|&x| !x) { s = -s; }
+            j = i;
+        }
+        s * d.sqrt()
+    }
+
+    /// Star with `n` points of outer radius `r`; `m` in `2..=n` sets the sharpness (Inigo Quilez).
+    /// The first point is along +y of the given coordinates.
+    fn star(x: f32, y: f32, r: f32, n: u32, m: f32) -> f32 {
+        use std::f32::consts::PI;
+        let an = PI / n as f32;
+        let en = PI / m;
+        let (acs, ecs) = ((an.cos(), an.sin()), (en.cos(), en.sin()));
+        let bn = x.atan2(y).rem_euclid(2. * an) - an;
+        let len = x.hypot(y);
+        let (mut px, mut py) = (len * bn.cos() - r * acs.0, len * bn.sin().abs() - r * acs.1);
+        let t = (-(px * ecs.0 + py * ecs.1)).clamp(0., r * acs.1 / ecs.1);
+        px += ecs.0 * t;
+        py += ecs.1 * t;
+        px.hypot(py) * px.signum()
+    }
+
+    /// A bottom-up 24-bit BMP. The importer copies the three bytes of each pixel verbatim into the
+    /// R, G, B bytes of an RGBA8 texture, so they are stored as R, G, B here (not BMP's B, G, R).
+    fn bmp(rgb: &[[u8; 3]]) -> Vec<u8> {
+        let data_len = (WIDTH * HEIGHT * 3) as usize;
+        let mut out = Vec::with_capacity(54 + data_len);
+        let u32le = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        out.extend_from_slice(b"BM");
+        u32le(&mut out, 54 + data_len as u32);
+        u32le(&mut out, 0);
+        u32le(&mut out, 54);
+        u32le(&mut out, 40);
+        u32le(&mut out, WIDTH);
+        u32le(&mut out, HEIGHT);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        for _ in 0..6 { u32le(&mut out, 0); }
+        for y in (0..HEIGHT).rev() {
+            for x in 0..WIDTH {
+                out.extend_from_slice(&rgb[(y * WIDTH + x) as usize]);
+            }
+        }
+        out
+    }
+}
+
+/// Pixel icons of the touch buttons, keyed by `touch_controls::Item::label`.
+fn touch_icon(label: &str) -> Option<&'static [&'static str]> {
+    Some(match label {
+        // Broom action: an open hand (kick a rival, catch the Snitch).
+        "GRAB" => &[
+            "....#......",
+            "..#.#.#....",
+            "..#.#.#.#..",
+            "..#.#.#.#..",
+            "..#.#.#.#..",
+            "#.#######..",
+            "##.######..",
+            ".########..",
+            "..#######..",
+            "...#####...",
+            "...#####...",
+        ],
+        "CAST" => &[
+            "...#.......",
+            "..###......",
+            ".#####.....",
+            "..###......",
+            "...#.#.....",
+            "......#....",
+            ".......#...",
+            "........#..",
+            ".........#.",
+            "..........#",
+        ],
+        "JUMP" => &[
+            ".....#.....",
+            "....###....",
+            "...#####...",
+            "..#######..",
+            ".#########.",
+            "....###....",
+            "....###....",
+            "....###....",
+            "....###....",
+        ],
+        "SPELL" => &[
+            ".....#.....",
+            ".....#.....",
+            "....###....",
+            "....###....",
+            "###########",
+            ".#########.",
+            "..#######..",
+            ".####.####.",
+            ".##.....##.",
+            "#.........#",
+        ],
+        "POTION" => &[
+            "....###....",
+            "....###....",
+            "....###....",
+            "...#####...",
+            "..#######..",
+            ".#########.",
+            ".#########.",
+            ".#########.",
+            "..#######..",
+        ],
+        "MAP" => &[
+            "###########",
+            "#.##.#.##.#",
+            "#.##.#.##.#",
+            "#.##.#.##.#",
+            "#.##.#.##.#",
+            "#.##.#.##.#",
+            "###########",
+        ],
+        "SKIP" => &[
+            "#....#.....#",
+            "##...##....#",
+            "###..###...#",
+            "####.####..#",
+            "###..###...#",
+            "##...##....#",
+            "#....#.....#",
+        ],
+        "II" => &[
+            "###..###",
+            "###..###",
+            "###..###",
+            "###..###",
+            "###..###",
+            "###..###",
+            "###..###",
+        ],
+        // Spell lesson arrows.
+        "UP" => &[
+            ".....#.....",
+            "....###....",
+            "...#####...",
+            "..#######..",
+            ".#########.",
+            "###########",
+            "...#####...",
+            "...#####...",
+            "...#####...",
+            "...#####...",
+        ],
+        "DOWN" => &[
+            "...#####...",
+            "...#####...",
+            "...#####...",
+            "...#####...",
+            "###########",
+            ".#########.",
+            "..#######..",
+            "...#####...",
+            "....###....",
+            ".....#.....",
+        ],
+        "LEFT" => &[
+            ".....#....",
+            "....##....",
+            "...###....",
+            "..########",
+            ".#########",
+            "##########",
+            ".#########",
+            "..########",
+            "...###....",
+            "....##....",
+            ".....#....",
+        ],
+        "RIGHT" => &[
+            "....#.....",
+            "....##....",
+            "....###...",
+            "########..",
+            "#########.",
+            "##########",
+            "#########.",
+            "########..",
+            "....###...",
+            "....##....",
+            "....#.....",
+        ],
+        _ => return None,
+    })
 }
 
 /// Splits `text` into lines no wider than `width`. Words wider than a line stay on their own line.
@@ -275,6 +908,14 @@ unsafe fn draw_border(a: CoreAccess<'_>, manager: *mut UObject, canvas: *mut UOb
     let level = unsafe { object(a, manager, "Level")? };
     let harry = unsafe { object(a, level, "PlayerHarryActor")? };
     let captured = live(a, harry) && unsafe { read_boolean(a, harry, "bIsCaptured") }.unwrap_or(false);
+    if std::env::var_os("HP2_HUD_TRACE").is_some() {
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 20 == 0 {
+            let both = unsafe { read_boolean(a, manager, "bBothBordersActive") }.unwrap_or(false);
+            let popup = unsafe { read_boolean(a, manager, "bPopupBorderActive") }.unwrap_or(false);
+            eprintln!("HP2_HUD DrawBorder height={height} captured={captured} both={both} popup={popup} manager={}", unsafe { (*manager).index });
+        }
+    }
     let border = unsafe { object(a, manager, "textureBorder")? };
     let target = CanvasTarget { canvas, tile_style: Some(1), fonts: [ptr::null_mut(); 4] };
     let mut rects = vec![Rect::new(0., h - height, w, height)];
@@ -429,6 +1070,9 @@ unsafe fn slide(a: CoreAccess<'_>, manager: *mut UObject, canvas: *mut UObject, 
     });
     let step = max * dt / SLIDE_SECONDS;
     let current = unsafe { f32_of(a, manager, "fCurrBorderHeight")? };
+    if std::env::var_os("HP2_HUD_TRACE").is_some() {
+        eprintln!("HP2_HUD slide growing={growing} current={current} max={max} dt={dt} now={now} manager={}", unsafe { (*manager).index });
+    }
     let next = if growing { (current + step).min(max) } else { (current - step).max(0.) };
     unsafe { set_f32(a, manager, "fCurrBorderHeight", next) }
 }
@@ -535,10 +1179,10 @@ unsafe fn callback(a: CoreAccess<'_>, receiver: *mut UObject, function: *mut UFu
 }
 
 unsafe fn find_function(a: CoreAccess<'_>, owner_path: &str, owner_class: &str, name: &str) -> RuntimeResult<*mut UFunction> {
-    let Some(owner) = (unsafe { a.find_object_by_name(a.native_class(owner_class)?, &owner_path.chars().map(u32::from).collect::<Vec<_>>())? }) else {
+    let Some(owner) = (unsafe { crate::ui_host::find_named(a, owner_class, owner_path)? }) else {
         return Ok(ptr::null_mut());
     };
-    Ok(unsafe { a.find_field(owner.cast(), a.intern_str(name, FindName::Find)?, a.native_class("Core.Function")?) }.cast::<UFunction>())
+    Ok(unsafe { crate::stock_graphics_menu::find_property(a, owner.cast(), name, "Core.Function")? }.cast::<UFunction>())
 }
 
 /// Take over the cutscene letterbox and subtitles for one draw.

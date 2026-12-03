@@ -168,11 +168,18 @@ fn app_suffix() -> &'static [u8] {
         b"harry-potter-2"
     }
 }
+/// `<home>/<app suffix>`, or an absolute `HP2_APP_ROOT` (Android: the user-chosen saves folder,
+/// giving `<root>/User`).
+fn app_root(home: &[u8]) -> Bytes {
+    env("HP2_APP_ROOT")
+        .filter(|s| s.first() == Some(&b'/'))
+        .unwrap_or_else(|| join(home, app_suffix()))
+}
 fn conventional(home: &[u8], leaf: &[u8]) -> Bytes {
-    join(&join(home, app_suffix()), leaf)
+    join(&app_root(home), leaf)
 }
 fn launcher(home: &[u8]) -> Option<Bytes> {
-    let app = join(home, app_suffix());
+    let app = app_root(home);
     let user = join(&app, b"User");
     if !tree(&app, 0o755) || !ensure(&user, 0o700) {
         return None;

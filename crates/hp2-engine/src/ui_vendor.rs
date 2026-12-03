@@ -4,7 +4,7 @@ use hp2_abi::engine::generated::{TArrayRaw,UFunction,UObject};
 use hp2_core::{ScriptPreCallDecision,core_access::{CoreAccess,RuntimeError,RuntimeResult},name_owner::FindName};
 use hp2_ui::{BlendMode,Color,Fit,Font,Node,Rect,Signal,Size,Store,TextureRef,Ui,col,image,label};
 use super::{CanvasTarget,find_function,int_of,param_object,player_fonts};
-use crate::{stock_graphics_menu::{Weak,field,is_a,live,object,prop},ui_host::{DrawTarget,HostMetrics,find_class,render_commands},ui_vm::{V,invoke_virtual}};
+use crate::{stock_graphics_menu::{Weak,field,is_a,live,object,prop,read_boolean},ui_host::{DrawTarget,HostMetrics,find_class,render_commands},ui_vm::{V,invoke_virtual}};
 
 #[derive(Clone,Debug,PartialEq)]
 struct Icon { texture:TextureRef,rect:Rect,source:Rect }
@@ -181,6 +181,28 @@ unsafe fn draw(a:CoreAccess<'_>,receiver:*mut UObject,canvas:*mut UObject)->Runt
             target.0.set_color(a,saved_color)?;
         }
         prop(a,canvas,"Font","Core.ObjectProperty",size_of::<*mut UObject>())?.cast::<*mut UObject>().write_unaligned(saved_font);Ok(())
+    }
+}
+/// Retail `IsMouseOverVendorButton` compares `Console.MouseX * Root.GUIScale` with the full-frame
+/// HUD canvas, but `RenderUWindow` copies `Viewport.WindowsMouseX` while the console draws in
+/// the centred 4:3 region (`game_tick::draw::console_block` shifts the pointer by that offset).
+/// On any canvas wider than 4:3 the Yes/No buttons missed by the offset (546 px on a 2800x1280
+/// phone). While only the vendor bar uses the pointer (`bVendorBar`, folio closed), the console
+/// pointer is stored back in full-frame units after the console has drawn; the next
+/// `RenderUWindow` recomputes it, so the region-relative cursor drawing is unchanged.
+/// `offset` is the region origin `console_block` subtracted from the pointer.
+pub(crate) unsafe fn restore_full_frame_pointer(a:CoreAccess<'_>,console:*mut UObject,offset:(f32,f32))->RuntimeResult<()> {
+    unsafe {
+        if !live(a,console){return Ok(());}
+        let Some(class)=find_class(a,"HGame.HPConsole")? else{return Ok(());};
+        if !is_a(a,console,class.cast())||!read_boolean(a,console,"bVendorBar")?{return Ok(());}
+        let book=object(a,console,"menuBook")?;if live(a,book)&&read_boolean(a,book,"bIsOpen")?{return Ok(());}
+        let viewport=object(a,console,"Viewport")?;let root=object(a,console,"Root")?;
+        if !live(a,viewport)||!live(a,root)||!read_boolean(a,viewport,"bWindowsMouseAvailable")?{return Ok(());}
+        let gui=super::f32_of(a,root,"GUIScale")?;if !(gui>0.){return Ok(());}
+        let x=(super::f32_of(a,viewport,"WindowsMouseX")?+offset.0)/gui;
+        let y=(super::f32_of(a,viewport,"WindowsMouseY")?+offset.1)/gui;
+        super::set_f32(a,console,"MouseX",x)?;super::set_f32(a,console,"MouseY",y)
     }
 }
 unsafe fn callback(a:CoreAccess<'_>,receiver:*mut UObject,function:*mut UFunction,params:*const u8,size:usize)->RuntimeResult<ScriptPreCallDecision> {

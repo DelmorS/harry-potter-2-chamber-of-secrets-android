@@ -334,11 +334,31 @@ pub(crate) fn save_slot_file_path(access: CoreAccess<'_>, leaf: &Path) -> Runtim
 /// `engine` is a live canonical `UGameEngine` record.
 pub(crate) unsafe fn save_game(access: CoreAccess<'_>, engine: *mut UGameEngine, position: i32) -> RuntimeResult<()> {
     if engine.is_null() { return Err(RuntimeError::new("Null canonical UGameEngine")); }
+    if position == 0 { note_slot_meta(access, engine); }
     #[cfg(unix)]
     if std::env::var_os("HP2_SYNC_SAVE").is_none() {
         return unsafe { forked::save_game(access, engine, position) };
     }
     unsafe { save_game_sync(access, engine, position) }
+}
+
+/// Leaves the start menu a caption for the slot being saved (map and time). Only player slots
+/// (`Save/Slot<n>`) get one; failure costs the caption and nothing else.
+fn note_slot_meta(access: CoreAccess<'_>, engine: *mut UGameEngine) {
+    let ops = CoreSaveGameOps::new(access);
+    let Ok(dir) = ops.slot_path() else { return };
+    if !crate::save_slots::is_player_slot(&dir) { return; }
+    let Ok(info) = ops.level_info(engine.cast()) else { return };
+    let Ok(text) = (unsafe { level_enter_text(access, info) }) else { return };
+    // `level_enter_text` returns a NUL-terminated string; read up to the terminator only.
+    let mut name = String::new();
+    for index in 0..512 {
+        let unit = unsafe { text.add(index).read_unaligned() };
+        if unit == 0 { break; }
+        name.extend(char::from_u32(unit));
+    }
+    eprintln!("HP2_SAVE slot dir={} map={name}", dir.display());
+    let _ = crate::save_slots::write_meta(&dir, &name);
 }
 
 /// The original blocking save: serialize the level, write the slot, return.

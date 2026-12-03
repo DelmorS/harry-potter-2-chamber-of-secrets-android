@@ -649,8 +649,9 @@ unsafe fn fps_block<O: DrawOps>(
         s.canvas_strlen_fps(canvas, fps, &mut text_width, &mut text_height)?;
         // CurX = ClipX - TextWidth - 12.f, evaluated left to right.
         let clip_x = unsafe { super::canvas_clip_x(canvas) };
-        unsafe { super::set_canvas_cur_x(canvas, (clip_x - text_width as f32) - 12.0) };
-        unsafe { super::set_canvas_cur_y(canvas, 12.0) };
+        let margin = hp2_platform::safe_area::margin_px(unsafe { super::canvas_size_y(canvas) } as f32);
+        unsafe { super::set_canvas_cur_x(canvas, (clip_x - text_width as f32) - 12.0 - margin) };
+        unsafe { super::set_canvas_cur_y(canvas, 12.0 + margin) };
         unsafe { super::set_canvas_color(canvas, [190, 198, 204, 255]) };
         s.canvas_printf_fps(canvas, fps)?;
 

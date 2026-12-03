@@ -736,6 +736,12 @@ unsafe fn server_switch_travel(
         Ok(result)
     };
     let mut map = unsafe { build_travel_info(access, engine, level, mode, players)? };
+    // `Browse` replaces the level and the old one (with this LevelInfo) is garbage-collected
+    // inside it, so NextURL is cleared now, while `info` is alive, and the URL is parsed from a
+    // copy. Clearing afterwards wrote through a freed FString (bionic's allocator aborts on it).
+    let mut next_units: Vec<u32> = unsafe { std::slice::from_raw_parts(next_url.data.cast::<u32>(), next_url.num.max(0) as usize) }.to_vec();
+    if next_units.last() != Some(&0) { next_units.push(0); }
+    let clear = unsafe { access.assign_fstring(ptr::addr_of_mut!((*info).next_url), &[0]) };
     let defaults = crate::url_owner::UrlOwner::current_defaults(access)?;
     let mut url = unsafe {
         let mut url = std::mem::MaybeUninit::<hp2_abi::engine::generated::FURL>::uninit();
@@ -748,7 +754,7 @@ unsafe fn server_switch_travel(
             &defaults,
             &mut url,
             ptr::addr_of_mut!((*engine).last_url),
-            next_url.data.cast::<u32>(),
+            next_units.as_ptr(),
             TRAVEL_RELATIVE,
         )
     };
@@ -765,9 +771,6 @@ unsafe fn server_switch_travel(
         }
     } else {
         Ok(false)
-    };
-    let clear = unsafe {
-        access.assign_fstring(ptr::addr_of_mut!((*info).next_url), &[0])
     };
     let error_cleanup = unsafe { access.destroy_owned_fstring(&mut error) };
     let url_cleanup = unsafe { crate::url_owner::UrlOwner::destroy(access, &mut url) };

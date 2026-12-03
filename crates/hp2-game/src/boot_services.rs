@@ -316,11 +316,19 @@ impl BootHost {
         self.system_ini = Some(paths.system_ini.clone());
         self.user_ini = Some(paths.user_ini.clone());
         self.user_root = Some(paths.user_root);
-        let log_path = self
+        let user_root = self
             .user_root
             .as_ref()
-            .ok_or_else(|| RuntimeError::new("User root was not initialized"))?
-            .join("HarryPotter2.log");
+            .ok_or_else(|| RuntimeError::new("User root was not initialized"))?;
+        let log_path = user_root.join("HarryPotter2.log");
+        // Android: the User dir is 0700, so adb's shell cannot read it on shared storage.
+        // Keep the engine log next to the crash logs (`<app root>/Logs`), which adb can pull.
+        #[cfg(target_os = "android")]
+        let log_path = user_root
+            .parent()
+            .map(|app| app.join("Logs"))
+            .filter(|logs| fs::create_dir_all(logs).is_ok())
+            .map_or(log_path, |logs| logs.join("HarryPotter2.log"));
         #[cfg(unix)]
         hp2_platform::crash_reporter::set_engine_log(&log_path);
         let mut log = fs::File::create(log_path)

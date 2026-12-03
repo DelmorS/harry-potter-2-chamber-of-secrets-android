@@ -521,9 +521,20 @@ pub(crate) fn play_music(
     song: &str,
     fade_in_time: f32,
 ) -> RuntimeResult<i32> {
-    with_audio(access, audio, |subsystem, host| {
+    let handle = with_audio(access, audio, |subsystem, host| {
         let cfg = config(access, audio, host.audio_radius_multiplier());
         subsystem.play_music(host, &cfg, song, fade_in_time)
+    })?;
+    if handle > 0 {
+        crate::music_resume::note_play(access, song);
+    }
+    Ok(handle)
+}
+
+/// Whether any music voice is playing (or fading).
+pub(crate) fn music_active(access: CoreAccess<'_>, audio: *mut UALAudioSubsystem) -> RuntimeResult<bool> {
+    with_audio(access, audio, |subsystem, _| {
+        Ok(subsystem.sources.iter().any(|s| s.id != 0 && (s.flags & hp2_audio::subsystem::SF_MUSIC) != 0))
     })
 }
 

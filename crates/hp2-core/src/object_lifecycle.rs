@@ -252,6 +252,11 @@ pub trait PurgeOps {
     fn destroy(&self, index: i32, object: *mut c_void) -> Result<(), Self::Error>;
     /// Free the object in the separate reverse pass after every Destroy hook ran.
     fn delete_object(&self, index: i32, object: *mut c_void) -> Result<(), Self::Error>;
+    /// Runs native member finalization ahead of the delete pass (default: none, so
+    /// `delete_object` finalizes). See `purge_garbage_with`.
+    fn finalize_object(&self, _index: i32, _object: *mut c_void) -> Result<(), Self::Error> {
+        Ok(())
+    }
     fn name_len(&self) -> Result<i32, Self::Error>;
     fn name_at(&self, index: i32) -> Result<*mut c_void, Self::Error>;
     fn name_flags(&self, name: *mut c_void) -> Result<u32, Self::Error>;
@@ -285,6 +290,21 @@ pub fn purge_garbage_with<O: PurgeOps>(no_gc: i32, ops: &O) -> Result<(), O::Err
                 // Already-destroyed objects still contribute to this count.
                 purged = purged.wrapping_add(1);
             }
+        }
+        index -= 1;
+    }
+
+    // Finalize every doomed object before freeing any: finalization reads the object's
+    // class record, and recycled slots can put instances below their (equally doomed)
+    // map-package class, which the descending delete pass would free first.
+    index = ops.object_len()? - 1;
+    while index >= 0 {
+        let object = ops.object_at(index)?;
+        if !object.is_null()
+            && ops.object_flags(object)? & RF_UNREACHABLE != 0
+            && ops.object_flags(object)? & RF_NATIVE == 0
+        {
+            ops.finalize_object(index, object)?;
         }
         index -= 1;
     }

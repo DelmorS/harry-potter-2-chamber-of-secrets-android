@@ -133,6 +133,20 @@ impl CoreAccess<'_> {
     /// The structure, field chain and optional field class remain live.
     pub unsafe fn find_field(
         self,
+        structure: *mut UStruct,
+        name: i32,
+        field_class: *mut UClass,
+    ) -> *mut UField {
+        let key = (structure as usize, name, field_class as usize);
+        self.cached_field(key, || unsafe { self.find_field_uncached(structure, name, field_class) } as usize) as *mut UField
+    }
+
+    /// The plain walk behind [`Self::find_field`].
+    ///
+    /// # Safety
+    /// As for `find_field`.
+    unsafe fn find_field_uncached(
+        self,
         mut structure: *mut UStruct,
         name: i32,
         field_class: *mut UClass,

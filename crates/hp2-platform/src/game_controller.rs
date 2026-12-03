@@ -21,7 +21,24 @@
 //! | D-pad | `JoyPovUp` / `JoyPovDown` / `JoyPovLeft` / `JoyPovRight` |
 //! In menus, the left stick and D-pad move the pointer, A clicks, and B
 //! sends Escape; stick and D-pad joystick events continue to reach the game.
-
+//!
+//! **Direct mode** (default on Android, `HP2_PAD_DIRECT=0/1` overrides): the
+//! stock `DefUser.ini` leaves every `Joy*` button unbound and its stick axes
+//! are ~150x weaker than the keyboard aliases, so the pad drives the
+//! keyboard/mouse keys the on-screen touch controls use instead:
+//!
+//! | Controller input | Key (binding) |
+//! |---|---|
+//! | left stick | `W`/`S`/`A`/`D` with hysteresis (the stock `JoyX`/`JoyY` axes still go out for broom and lessons) |
+//! | right stick | per-frame `MouseX`/`MouseY` look (see [`look_step`]) |
+//! | RT | `LeftMouse` (cast, broom action, vendor reply) |
+//! | A | `Ctrl` (jump) |
+//! | B | `Q` (drink Wiggenweld) |
+//! | X | `Enter` (skip cutscene) |
+//! | Y | `Space` (cycle duel spell) |
+//! | LB / LT / RB | `1` / `2` / `3` (duel spells) |
+//! | Start / Back | `Escape` (pause) / `Tab` (map) |
+//! | D-pad | arrow keys (spell lesson arrows, broom pitch/yaw) |
 //!
 //! Dead zone is the existing `JoystickDeadZone`. Opening honours the
 //! original joystick selection (`JoystickNumber`) at start-up and hot-plugs
@@ -29,7 +46,7 @@
 
 use crate::input_event::{ik, ist};
 use crate::joystick_input::map_joystick_axis;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
 /// `SDL_GameControllerAxis`.
 pub mod axis {
@@ -87,6 +104,41 @@ static ALLOWED: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static TRIGGERS_DOWN: AtomicU8 = AtomicU8::new(0);
 static MENU_MODE: AtomicBool = AtomicBool::new(false);
+/// `W`, `S`, `A`, `D` held by the left stick in direct mode (bits 0..3).
+static WALK_HELD: AtomicU8 = AtomicU8::new(0);
+/// Last raw stick values (left X, left Y, right X, right Y).
+static STICKS: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
+/// Whether the pad was the last thing used (the touch overlay hides then).
+static PAD_IN_USE: AtomicBool = AtomicBool::new(false);
+
+/// Whether pad buttons drive the keyboard bindings instead of `Joy*` keys.
+pub fn direct() -> bool {
+    static DIRECT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| match std::env::var("HP2_PAD_DIRECT").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => cfg!(target_os = "android"),
+    });
+    *DIRECT
+}
+
+/// Whether an open pad is the most recent input (the touch overlay hides then).
+pub fn in_use() -> bool {
+    active() && PAD_IN_USE.load(Ordering::Relaxed)
+}
+
+/// Marks the most recent input as the pad (`true`) or touch (`false`).
+pub fn set_in_use(pad: bool) {
+    PAD_IN_USE.store(pad, Ordering::Relaxed);
+}
+
+/// Walk keys in `WALK_HELD` bit order.
+const WALK_KEYS: [i32; 4] = [ik::W, ik::S, ik::A, ik::D];
+/// Stick deflection (0..1) that presses / releases a walk key.
+const WALK_PRESS: f32 = 0.35;
+const WALK_RELEASE: f32 = 0.25;
+/// Right stick look speed at full deflection, in window heights per second.
+const LOOK_RATE_X: f32 = 1.1;
+const LOOK_RATE_Y: f32 = 0.6;
 
 /// Sets whether controller buttons and pointer movement use menu controls.
 pub fn set_menu_mode(enabled: bool) {
@@ -138,6 +190,9 @@ pub fn active() -> bool {
 
 /// Key a controller button drives, or `None` for unmapped buttons.
 pub fn button_key(button: i32) -> Option<i32> {
+    if direct() {
+        return direct_button_key(button);
+    }
     Some(match button {
         button::X => ik::JOY1,
         button::A => ik::JOY1 + 1,
@@ -157,11 +212,105 @@ pub fn button_key(button: i32) -> Option<i32> {
     })
 }
 
+/// Direct-mode button keys (see the module table).
+fn direct_button_key(button: i32) -> Option<i32> {
+    Some(match button {
+        button::A => ik::CTRL,
+        button::B => ik::Q,
+        button::X => ik::ENTER,
+        button::Y => ik::SPACE,
+        button::LEFT_SHOULDER => ik::N1,
+        button::RIGHT_SHOULDER => ik::N1 + 2,
+        button::BACK => ik::TAB,
+        button::START => ik::ESCAPE,
+        button::DPAD_UP => ik::UP,
+        button::DPAD_DOWN => ik::DOWN,
+        button::DPAD_LEFT => ik::LEFT,
+        button::DPAD_RIGHT => ik::RIGHT,
+        _ => return None,
+    })
+}
+
+/// Key a trigger (0 = left, 1 = right) presses past half pull.
+fn trigger_key(index: usize) -> i32 {
+    if direct() {
+        [ik::N1 + 1, ik::LEFT_MOUSE][index]
+    } else {
+        ik::JOY1 + TRIGGER_BUTTON_OFFSET[index]
+    }
+}
+
 /// Every key this layer can hold down, for release on unplug.
 pub fn held_key_candidates() -> impl Iterator<Item = i32> {
+    let walk: &[i32] = if direct() { &WALK_KEYS } else { &[] };
     (0..=button::DPAD_RIGHT)
         .filter_map(button_key)
-        .chain(TRIGGER_BUTTON_OFFSET.iter().map(|offset| ik::JOY1 + offset))
+        .chain((0..2).map(trigger_key))
+        .chain(walk.iter().copied())
+}
+
+/// Direct mode: walk-key transitions for the current left stick. `menu`
+/// releases everything (menus move the pointer with the stick instead).
+pub fn walk_events(menu: bool, dead_zone: f32) -> Vec<KeyEvent> {
+    let mut out = Vec::new();
+    if !direct() {
+        return out;
+    }
+    let held = WALK_HELD.load(Ordering::Relaxed);
+    let mut x = STICKS[0].load(Ordering::Relaxed) as f32 / 32768.0;
+    let mut y = STICKS[1].load(Ordering::Relaxed) as f32 / 32768.0;
+    if x.hypot(y) < dead_zone || menu || !active() {
+        (x, y) = (0.0, 0.0);
+    }
+    // On a broom the stick steers through the arrow keys, like the touch stick.
+    let broom = crate::touch_controls::reported_scene().broom;
+    {
+        static STEER: std::sync::Mutex<Option<crate::touch_controls::BroomSteer>> = std::sync::Mutex::new(None);
+        let mut steer = STEER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let steer = steer.get_or_insert_with(Default::default);
+        let (sx, sy) = if broom { (x, y) } else { (0.0, 0.0) };
+        out.extend(steer.step(sx, sy).into_iter().map(|(key, action)| (key, action, 0.0)));
+    }
+    if broom {
+        (x, y) = (0.0, 0.0);
+    }
+    // Stick up is negative y.
+    let push = [-y, y, -x, x];
+    let mut next = 0u8;
+    for (i, v) in push.into_iter().enumerate() {
+        let on = held & (1 << i) != 0;
+        if if on { v > WALK_RELEASE } else { v > WALK_PRESS } {
+            next |= 1 << i;
+        }
+    }
+    for (i, key) in WALK_KEYS.into_iter().enumerate() {
+        let bit = 1u8 << i;
+        if (held ^ next) & bit != 0 {
+            out.push((key, if next & bit != 0 { ist::PRESS } else { ist::RELEASE }, 0.0));
+        }
+    }
+    WALK_HELD.store(next, Ordering::Relaxed);
+    out
+}
+
+/// Direct mode: right-stick look for one frame of `dt` seconds, in window
+/// pixels (`dy` positive downwards) for a window `height` pixels tall.
+pub fn look_step(dt: f32, height: f32, dead_zone: f32, sensitivity: f32) -> (f32, f32) {
+    // On a broom the mouse axes would steer it too (and fight the stick), so no look there.
+    if !direct() || !active() || menu_mode() || crate::touch_controls::reported_scene().broom {
+        return (0.0, 0.0);
+    }
+    let x = STICKS[2].load(Ordering::Relaxed) as f32 / 32768.0;
+    let y = STICKS[3].load(Ordering::Relaxed) as f32 / 32768.0;
+    let len = x.hypot(y);
+    let dead = dead_zone.max(0.12);
+    if len <= dead {
+        return (0.0, 0.0);
+    }
+    // Radial dead zone, then a quadratic response for fine aim near the centre.
+    let mag = ((len - dead) / (1.0 - dead)).clamp(0.0, 1.0);
+    let scale = mag * mag / len * height * dt * sensitivity;
+    (x * scale * LOOK_RATE_X, y * scale * LOOK_RATE_Y)
 }
 
 /// The raw axis keys this layer drives, for zeroing on unplug.
@@ -195,6 +344,17 @@ pub fn translate_button(button: i32, pressed: bool) -> Option<(i32, i32)> {
     button_key(button).map(|key| (key, if pressed { ist::PRESS } else { ist::RELEASE }))
 }
 
+/// Remembers a stick position (also for events an engine menu swallows, so
+/// walking and looking do not resume from a stale value afterwards).
+pub fn record_axis(axis: i32, raw: i32) {
+    if let Some(slot) = [axis::LEFT_X, axis::LEFT_Y, axis::RIGHT_X, axis::RIGHT_Y].iter().position(|&a| a == axis) {
+        STICKS[slot].store(raw, Ordering::Relaxed);
+    }
+    if raw.unsigned_abs() > 12000 {
+        PAD_IN_USE.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Translates a controller axis. `raw` is the signed 16-bit SDL value;
 /// `look_sensitivity` scales the right stick after the dead zone. Trigger
 /// transitions keep their last digital state process-wide, like the C++
@@ -217,9 +377,20 @@ pub fn translate_axis(
         _ => return AxisEvents::default(),
     };
     let mut out = AxisEvents::default();
-    if let Some((key, mut value)) = map_joystick_axis(joy_axis, raw, dead_zone, scale_x, scale_y) {
+    record_axis(axis, raw);
+    // Direct mode looks through the mouse axes (`look_step`), not the weak `JoyU`/`JoyV`.
+    // On a broom the left stick steers through the arrow keys (`walk_events`); a non-zero
+    // frame-rate dependent `aJoyBroomYaw/Pitch` would take over from them, so it stays at zero.
+    let broom_left = joy_axis <= 1 && crate::touch_controls::reported_scene().broom;
+    let analog = !(direct() && joy_axis >= 4);
+    if let Some((key, mut value)) =
+        map_joystick_axis(joy_axis, raw, dead_zone, scale_x, scale_y).filter(|_| analog)
+    {
         if joy_axis >= 4 {
             value *= look_sensitivity;
+        }
+        if direct() && broom_left {
+            value = 0.0;
         }
         out.items[0] = (key, ist::AXIS, value);
         out.len = 1;
@@ -235,7 +406,7 @@ pub fn translate_axis(
                 TRIGGERS_DOWN.fetch_and(!bit, Ordering::Relaxed);
             }
             out.items[out.len] = (
-                ik::JOY1 + TRIGGER_BUTTON_OFFSET[index],
+                trigger_key(index),
                 if now_down { ist::PRESS } else { ist::RELEASE },
                 0.0,
             );
@@ -290,6 +461,7 @@ mod ffi {
         pub fn SDL_GameControllerGetJoystick(controller: *mut c_void) -> *mut c_void;
         pub fn SDL_JoystickInstanceID(joystick: *mut c_void) -> i32;
         pub fn SDL_GameControllerEventState(state: i32) -> i32;
+        pub fn SDL_GameControllerName(controller: *mut c_void) -> *const std::ffi::c_char;
     }
 }
 
@@ -330,6 +502,9 @@ fn open_index(index: i32) -> bool {
         ffi::SDL_GameControllerEventState(SDL_ENABLE);
         let instance_id = ffi::SDL_JoystickInstanceID(ffi::SDL_GameControllerGetJoystick(controller));
         *slot = Some(Open { controller: controller as usize, instance_id });
+        let name = ffi::SDL_GameControllerName(controller);
+        let name = if name.is_null() { "?".into() } else { std::ffi::CStr::from_ptr(name).to_string_lossy() };
+        eprintln!("HP2_PAD opened #{index} \"{name}\" (direct={})", direct());
     }
     TRIGGERS_DOWN.store(0, Ordering::Relaxed);
     ACTIVE.store(true, Ordering::Release);
@@ -340,7 +515,15 @@ fn open_index(index: i32) -> bool {
 /// original `JoystickNumber` selection), if permitted and recognized.
 #[cfg(feature = "sdl")]
 pub fn open_configured(joystick_number: i32) -> bool {
-    permitted() && open_index(joystick_number)
+    // A pad that is not at the configured index (another device sits there)
+    // still opens: the first recognized controller takes over.
+    let opened = permitted() && (open_index(joystick_number) || open_first_available());
+    if !opened && direct() {
+        // SAFETY: plain SDL query after start-up.
+        let count = unsafe { ffi::SDL_NumJoysticks() };
+        eprintln!("HP2_PAD none opened at start ({count} joysticks, permitted={})", permitted());
+    }
+    opened
 }
 
 /// Opens the first recognized controller, if permitted.
@@ -369,6 +552,11 @@ pub fn close() -> bool {
     unsafe { ffi::SDL_GameControllerClose(open.controller as *mut _) };
     ACTIVE.store(false, Ordering::Release);
     TRIGGERS_DOWN.store(0, Ordering::Relaxed);
+    WALK_HELD.store(0, Ordering::Relaxed);
+    PAD_IN_USE.store(false, Ordering::Relaxed);
+    for stick in &STICKS {
+        stick.store(0, Ordering::Relaxed);
+    }
     true
 }
 
@@ -438,6 +626,16 @@ mod tests {
         let right = translate_axis(axis::TRIGGER_RIGHT, 30000, 0.0, 1.0, 1.0, 1.0);
         assert_eq!((right.items[0].0, right.items[1].0), (ik::JOY_R, ik::JOY1 + 11));
         reset();
+    }
+
+    #[test]
+    fn direct_mode_buttons_use_the_keyboard_bindings() {
+        assert_eq!(direct_button_key(button::A), Some(ik::CTRL));
+        assert_eq!(direct_button_key(button::B), Some(ik::Q));
+        assert_eq!(direct_button_key(button::START), Some(ik::ESCAPE));
+        assert_eq!(direct_button_key(button::BACK), Some(ik::TAB));
+        assert_eq!(direct_button_key(button::RIGHT_SHOULDER), Some(ik::N1 + 2));
+        assert_eq!(direct_button_key(button::GUIDE), None);
     }
 
     #[test]

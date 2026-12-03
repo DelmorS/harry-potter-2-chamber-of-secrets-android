@@ -1,0 +1,22 @@
+// Packages the prebuilt native libraries (libmain.so from crates/hp2-android,
+// libSDL2.so, libopenal.so) into src/main/jniLibs; see README.md and
+// Build/android_build.sh for how they are produced.
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.hp2.game'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.hp2.game'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '0.2.1'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    packagingOptions { jniLibs { useLegacyPackaging = false } }
+    buildTypes {
+        release { signingConfig signingConfigs.debug }
+    }
+    lint { abortOnError false }
+}

@@ -349,6 +349,12 @@ unsafe fn cleanup_destroyed_direct(
     let state = access
         .owner_context::<crate::core_owner::EngineState>()
         .ok_or_else(|| RuntimeError::new("Engine owner context is unavailable"))?;
+    // The cache is keyed by class address: once any object was freed (a map's own
+    // classes are collected on travel) that address may belong to another class.
+    let epoch = access.object_free_epoch();
+    if state.cleanup_slots_epoch.replace(epoch) != epoch {
+        state.cleanup_slots.borrow_mut().clear();
+    }
     let mut index = 0;
     while index < count {
         let active = unsafe { crate::level_owner::actor_at(level, index) };
@@ -537,6 +543,13 @@ unsafe fn clear_deleted_actor_reference(
     modify: bool,
 ) -> RuntimeResult<()> {
     let referenced = unsafe { slot.read_unaligned() };
+    // A reference to an actor that was already freed (cutscenes skipped in quick succession destroy
+    // actors other actors still point at) must not be dereferenced: collection would have nulled it.
+    // `contains_object` never touches the pointee.
+    if !referenced.is_null() && !access.contains_object(referenced) {
+        unsafe { slot.write_unaligned(ptr::null_mut()); }
+        return Ok(());
+    }
     if referenced.is_null()
         || !unsafe {
             hp2_core::object_model::is_a(referenced.cast(), actor_class.cast())
@@ -643,6 +656,11 @@ unsafe fn cleanup_reference_property(
     for index in 0..array_dim {
         let slot = unsafe { slot_base.add(index as usize) };
         let referenced = unsafe { slot.read_unaligned() };
+        // Same guard as `clear_deleted_actor_reference`: a freed referent is never dereferenced.
+        if !referenced.is_null() && !access.contains_object(referenced) {
+            unsafe { slot.write_unaligned(ptr::null_mut()); }
+            continue;
+        }
         if referenced.is_null()
             || !unsafe {
                 hp2_core::object_model::is_a(referenced.cast(), actor_class.cast())

@@ -76,7 +76,7 @@ unsafe fn member(a: CoreAccess<'_>, o: *mut UObject, n: &str, m: &str, kind: &st
     }
 }
 pub(crate) unsafe fn declared(a: CoreAccess<'_>, path: &str) -> RuntimeResult<*mut UFunction> {
-    unsafe { Ok(a.find_object_by_name(a.native_class("Core.Function")?, &path.chars().map(u32::from).collect::<Vec<_>>())?.unwrap_or(ptr::null_mut()).cast()) }
+    unsafe { Ok(crate::ui_host::find_named(a, "Core.Function", path)?.unwrap_or(ptr::null_mut()).cast()) }
 }
 pub(crate) unsafe fn resolved(a: CoreAccess<'_>, o: *mut UObject, name: &str) -> RuntimeResult<*mut UFunction> {
     unsafe {
@@ -115,7 +115,7 @@ pub(crate) unsafe fn read_string(a: CoreAccess<'_>, o: *mut UObject, name: &str)
         string_value(a, &raw)
     }
 }
-unsafe fn returned_string(a: CoreAccess<'_>, o: *mut UObject, f: *mut UFunction, args: &[(&str, V<'_>)]) -> RuntimeResult<String> {
+pub(crate) unsafe fn returned_string(a: CoreAccess<'_>, o: *mut UObject, f: *mut UFunction, args: &[(&str, V<'_>)]) -> RuntimeResult<String> {
     unsafe {
         parameter(a, f, "ReturnValue", "Core.StrProperty", size_of::<TArrayRaw>())?;
         let mut raw: TArrayRaw = std::mem::zeroed();
@@ -243,7 +243,7 @@ impl Functions {
         }) }
     }
 }
-unsafe fn player(a: CoreAccess<'_>, console: *mut UObject) -> RuntimeResult<*mut UObject> {
+pub(crate) unsafe fn player(a: CoreAccess<'_>, console: *mut UObject) -> RuntimeResult<*mut UObject> {
     unsafe { need(a, console)?; let viewport = object(a, console, "Viewport")?; need(a, viewport)?; let p = object(a, viewport, "Actor")?; need(a, p)?; Ok(p) }
 }
 unsafe fn level(a: CoreAccess<'_>, console: *mut UObject) -> RuntimeResult<*mut UObject> {
@@ -379,8 +379,53 @@ unsafe fn scale_and_draw(a: CoreAccess<'_>, console: *mut UObject, c: *mut UObje
 unsafe fn localize(a: CoreAccess<'_>, console: *mut UObject, key: &str) -> RuntimeResult<String> {
     unsafe { returned_string(a, console, resolved(a, console, "Localize")?, &[("SectionName", V::S("all")), ("KeyName", V::S(key)), ("PackageName", V::S("HPMenu"))]) }
 }
+/// The retail startup script opens the main menu and closes it again in the same
+/// tick, leaving only the 3D background (and Android has no keyboard to open one).
+/// Once per process, open the main page ourselves the way `TriggerChangeLevel` does
+/// when returning to `Startup.unr`. The render hook only records the console; the
+/// script call runs from the engine tick, because calling it mid-frame (between the
+/// renderer's Lock and Unlock) stalls presentation. `HP2_NO_AUTOMENU` disables it
+/// for map-launch debugging (`hp2.args`).
+#[cfg(target_os = "android")]
+static AUTOMENU_CONSOLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "android")]
+static AUTOMENU_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "android")]
+fn android_note_console(console: *mut UObject) {
+    use std::sync::atomic::Ordering;
+    AUTOMENU_CONSOLE.store(console as usize, Ordering::Relaxed);
+    AUTOMENU_FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "android")]
+pub(crate) unsafe fn android_open_main_menu(a: CoreAccess<'_>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    // The custom start menu replaces the stock level list; `HP2_START_MENU=0` brings the list back.
+    if DONE.load(Ordering::Relaxed) || std::env::var_os("HP2_NO_AUTOMENU").is_some() || crate::start_menu::enabled() { return; }
+    if AUTOMENU_FRAMES.load(Ordering::Relaxed) < 120 { return; }
+    DONE.store(true, Ordering::Relaxed);
+    let console = AUTOMENU_CONSOLE.load(Ordering::Relaxed) as *mut UObject;
+    let result = unsafe {
+        (|| -> RuntimeResult<()> {
+            need(a, console)?;
+            let book = object(a, console, "MenuBook")?;
+            need(a, book)?;
+            if read_boolean(a, book, "bIsOpen")? { return Ok(()); }
+            ui_vm::invoke(a, book, "OpenBook", &[("pageName", V::S("Main"))], &[], ptr::null_mut())?;
+            ui_vm::invoke(a, book, "OnLevelLoadDone", &[], &[], ptr::null_mut())?;
+            Ok(())
+        })()
+    };
+    if let Err(error) = result { eprintln!("HP2_AUTOMENU failed: {error:?}"); } else { eprintln!("HP2_AUTOMENU opened main menu"); }
+}
+
 unsafe fn action(a: CoreAccess<'_>, console: *mut UObject, c: *mut UObject, functions: &Functions) -> RuntimeResult<()> {
     unsafe {
+        #[cfg(target_os = "android")]
+        android_note_console(console);
+        crate::start_menu::note_console(console);
         let f = resolved(a, console, "DrawLevelAction")?;
         if f != functions.action && f != functions.base_action { return call_canvas(a, console, f, c); }
         let base = f == functions.base_action && !functions.base_action.is_null();

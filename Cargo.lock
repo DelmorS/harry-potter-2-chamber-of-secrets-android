@@ -368,6 +368,22 @@ name = "hp2-abi"
 version = "0.1.0"
 
 [[package]]
+name = "hp2-android"
+version = "0.1.0"
+dependencies = [
+ "hp2-abi",
+ "hp2-bootstrap-paths",
+ "hp2-core",
+ "hp2-engine",
+ "hp2-game",
+ "hp2-launcher",
+ "hp2-platform",
+ "hp2-wgpu",
+ "libc",
+ "log",
+]
+
+[[package]]
 name = "hp2-audio"
 version = "0.1.0"
 dependencies = [

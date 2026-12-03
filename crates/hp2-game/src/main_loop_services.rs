@@ -305,6 +305,18 @@ fn call_leaf(
                 if let Some(previous) = timing.last_start.replace(start) {
                     timing.interval_ms.push(start.duration_since(previous).as_secs_f32() * 1000.0);
                 }
+                // A live window of the last 300 ticks, for spotting hitches while playing.
+                if timing.tick_ms.len() % 300 == 0 && timing.interval_ms.len() >= 300 {
+                    let stats = |all: &[f32]| {
+                        let mut v = all[all.len() - 300..].to_vec();
+                        v.sort_by(f32::total_cmp);
+                        (v[150], v[285], v[299])
+                    };
+                    let (t50, t95, tmax) = stats(&timing.tick_ms);
+                    let (i50, i95, imax) = stats(&timing.interval_ms);
+                    let (world, client, acquire, unlock) = hp2_engine::game_tick::tick::take_phase_ms();
+                    eprintln!("HP2_FRAME tick p50={t50:.1} p95={t95:.1} max={tmax:.1} ms | interval p50={i50:.1} p95={i95:.1} max={imax:.1} ms | avg world={:.1} render={:.1} (acquire={:.1} submit+present={:.1}) ms", world / 300.0, client / 300.0, acquire / 300.0, unlock / 300.0);
+                }
             }
             ticked?;
         }

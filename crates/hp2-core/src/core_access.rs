@@ -224,7 +224,21 @@ struct CoreState {
     /// three object lookups.
     native_class_cache: RefCell<crate::fast_hash::FastMap<String, *mut UClass>>,
     /// Reflected property offsets by (class, name, kind); absent properties are cached too.
+    /// Keyed by class address, so it is dropped whenever `object_free_epoch` moves.
     property_slots: RefCell<crate::fast_hash::FastMap<usize, Vec<PropertySlotEntry>>>,
+    /// `object_free_epoch` value `property_slots` was filled under.
+    property_slots_epoch: Cell<u64>,
+    /// `find_field` results (absence included) by (structure, name, field class). The VM
+    /// looks script functions up by name on every call and the plain walk visits every field
+    /// of the class chain; keyed by addresses, so dropped whenever `object_free_epoch` moves.
+    pub(crate) field_cache: RefCell<crate::fast_hash::FastMap<(usize, i32, usize), usize>>,
+    /// (`object_free_epoch`, object count) the cache was filled under: loading a class creates
+    /// objects, so a cached miss cannot outlive a newly loaded field.
+    pub(crate) field_cache_epoch: Cell<(u64, usize)>,
+    /// Bumped by every `free_slot`. Caches keyed by an object's address compare it to know
+    /// that the address may now belong to a different object (a garbage-collected map
+    /// class whose memory the allocator handed to another class).
+    object_free_epoch: Cell<u64>,
     /// Name indices `property_value` needs on every call: None, Vector, Rotator, Plane.
     /// `None` is cached once found; the others only once they are nonzero (a missing
     /// name reads as index 0 and could still appear later).
@@ -379,6 +393,10 @@ impl CoreOwner {
                 loaded_native_modules: UnsafeCell::new(Default::default()),
                 native_class_cache: RefCell::new(Default::default()),
                 property_slots: RefCell::new(Default::default()),
+                property_slots_epoch: Cell::new(0),
+                field_cache: RefCell::new(Default::default()),
+                field_cache_epoch: Cell::new((0, 0)),
+                object_free_epoch: Cell::new(0),
                 value_names: Cell::new([None; 4]),
                 property_type_names: Cell::new([None; 4]),
 
@@ -449,7 +467,9 @@ impl CoreOwner {
             while index >= 0 {
                 if unsafe { (*access.storage()).needs_teardown(index) } {
                     destroyed = true;
+                    let name = pre_exit_object_name(access, index);
                     let result = unsafe { access.destroy_slot(index) };
+                    report_pre_exit_error("destroy", index, &name, &result);
                     if first_error.is_none() {
                         first_error = result.err();
                     }
@@ -460,10 +480,28 @@ impl CoreOwner {
                 break;
             }
         }
+        // Finalize every object before releasing any allocation: finalization reads the
+        // object's class record, and after level changes recycled slots put instances
+        // below their (map-package) class, so a single descending free pass released the
+        // class first and its instances then read freed memory.
         let mut index = access.object_count() - 1;
         while index >= 0 {
             if unsafe { (*access.storage()).is_owned(index) } {
+                let name = pre_exit_object_name(access, index);
+                let result = unsafe { access.finalize_slot(index) };
+                report_pre_exit_error("finalize", index, &name, &result);
+                if first_error.is_none() {
+                    first_error = result.err();
+                }
+            }
+            index -= 1;
+        }
+        let mut index = access.object_count() - 1;
+        while index >= 0 {
+            if unsafe { (*access.storage()).is_owned(index) } {
+                let name = pre_exit_object_name(access, index);
                 let result = unsafe { access.free_slot(index) };
+                report_pre_exit_error("free", index, &name, &result);
                 if first_error.is_none() {
                     first_error = result.err();
                 }
@@ -526,6 +564,26 @@ pub struct CoreAccess<'a> {
     state: &'a CoreState,
     objects_closed: &'a Cell<bool>,
     _engine_thread: PhantomData<Rc<()>>,
+}
+
+/// Name of the object in `index` for pre-exit diagnostics (read before the slot is freed).
+fn pre_exit_object_name(access: CoreAccess<'_>, index: i32) -> String {
+    let object = access.object_at(index);
+    if object.is_null() {
+        return "<null>".to_owned();
+    }
+    let name = unsafe { i32::from_ne_bytes((*object).name) };
+    access.name_text(name).map_or_else(
+        |_| format!("<name {name}>"),
+        |text| text.iter().filter_map(|&unit| char::from_u32(unit)).collect(),
+    )
+}
+
+/// Teardown errors are retained but not fatal; log each so the failing object is known.
+fn report_pre_exit_error(phase: &str, index: i32, name: &str, result: &RuntimeResult<()>) {
+    if let Err(error) = result {
+        eprintln!("HP2_PRE_EXIT {phase} index={index} object={name}: {error}");
+    }
 }
 
 impl<'a> CoreAccess<'a> {
@@ -1172,6 +1230,27 @@ impl<'a> CoreAccess<'a> {
         self.intern(&units[..count], mode)
     }
 
+    /// Changes whenever an object is freed. A cache keyed by object addresses must be
+    /// discarded when this differs from the value it was filled under: the allocator may
+    /// hand a freed object's memory to a new, unrelated object.
+    /// Memo for `find_field` (see `field_cache`).
+    pub(crate) fn cached_field(self, key: (usize, i32, usize), find: impl FnOnce() -> usize) -> usize {
+        let epoch = (self.object_free_epoch(), self.object_count() as usize);
+        if self.state.field_cache_epoch.replace(epoch) != epoch {
+            self.state.field_cache.borrow_mut().clear();
+        }
+        if let Some(&field) = self.state.field_cache.borrow().get(&key) {
+            return field;
+        }
+        let field = find();
+        self.state.field_cache.borrow_mut().insert(key, field);
+        field
+    }
+
+    pub fn object_free_epoch(self) -> u64 {
+        self.state.object_free_epoch.get()
+    }
+
     pub fn native_class(self, name: &str) -> RuntimeResult<*mut UClass> {
         if let Some(&class) = self.state.native_class_cache.borrow().get(name) {
             return Ok(class);
@@ -1197,6 +1276,10 @@ impl<'a> CoreAccess<'a> {
         kind: &str,
     ) -> RuntimeResult<Option<PropertySlot>> {
         let key = class as usize;
+        let epoch = self.object_free_epoch();
+        if self.state.property_slots_epoch.replace(epoch) != epoch {
+            self.state.property_slots.borrow_mut().clear();
+        }
         if let Some(entries) = self.state.property_slots.borrow().get(&key) {
             if let Some(entry) = entries.iter().find(|entry| entry.name == name && entry.kind == kind) {
                 return Ok(entry.slot);
@@ -1846,11 +1929,13 @@ impl<'a> CoreAccess<'a> {
                 if valid {
                     Ok(())
                 } else {
+                    eprintln!("HP2_UNHASH object {object:p} index={index} bucket={bucket} check={kind} failed (object freed while hashed elsewhere or twice)");
                     Err(RuntimeError::new(if kind == 1 { "Removed!=0" } else { "Removed==1" }))
                 }
             })
         };
         let allocation = unsafe { (*self.storage()).remove_owned(index)? };
+        self.state.object_free_epoch.set(self.state.object_free_epoch.get().wrapping_add(1));
         unsafe { &mut *self.state.startup_structs.get() }
             .retain(|entry| entry.structure != object);
         let frame = unsafe { (*object).state_frame };

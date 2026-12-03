@@ -38,6 +38,7 @@ fn event(kind: u32) -> SdlEvent {
         window_data1: 0,
         window_data2: 0,
         window_flags: 0,
+        ..Default::default()
     }
 }
 

@@ -262,6 +262,10 @@ pub unsafe fn scalar(op: u32, a: Hp2VmStringView, b: Hp2VmStringView, result: *m
             237 => a_data.read() as i32,
             _ => unreachable!("invalid string scalar native"),
         };
+        if op == 126 && std::env::var_os("HP2_TRACE_ALL").is_some() {
+            let show = |p: *const Tchar| -> String { let mut v = String::new(); let mut c = p; while !c.is_null() && c.read() != 0 && v.len() < 80 { v.push(char::from_u32(c.read() as u32).unwrap_or('?')); c = c.add(1); } v };
+            eprintln!("HP2_INSTR a={:?} b={:?} -> {value}", show(a_data), show(b_data));
+        }
         result.write(value);
     }
 }

@@ -367,9 +367,10 @@ impl SimpleLinePipeline {
                 shader_location: 1,
             },
         ];
+        let layouts = ExplicitLayouts::new(device, 0);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("simple.wgsl line pipeline"),
-            layout: None,
+            layout: Some(&layouts.pipeline),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
@@ -395,8 +396,8 @@ impl SimpleLinePipeline {
             multiview_mask: None,
             cache: None,
         });
-        let frame_uniforms_layout = pipeline.get_bind_group_layout(0);
-        let draw_params_layout = pipeline.get_bind_group_layout(1);
+        let frame_uniforms_layout = layouts.frame;
+        let draw_params_layout = layouts.params;
         Self {
             pipeline,
             frame_uniforms_layout,
@@ -517,7 +518,7 @@ impl SimpleLinePipeline {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &frame_uniforms_bind_group, &[]);
-        pass.set_bind_group(1, &draw_params_bind_group, &[]);
+        pass.set_bind_group(1, &draw_params_bind_group, &[0]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.draw(0..vertices.len() as u32, 0..1);
     }
@@ -602,9 +603,10 @@ impl SimpleTrianglePipeline {
                 shader_location: 1,
             },
         ];
+        let layouts = ExplicitLayouts::new(device, 0);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("simple.wgsl triangle pipeline"),
-            layout: None,
+            layout: Some(&layouts.pipeline),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
@@ -630,8 +632,8 @@ impl SimpleTrianglePipeline {
             multiview_mask: None,
             cache: None,
         });
-        let frame_uniforms_layout = pipeline.get_bind_group_layout(0);
-        let draw_params_layout = pipeline.get_bind_group_layout(1);
+        let frame_uniforms_layout = layouts.frame;
+        let draw_params_layout = layouts.params;
         Self {
             pipeline,
             frame_uniforms_layout,
@@ -733,7 +735,7 @@ impl SimpleTrianglePipeline {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &frame_uniforms_bind_group, &[]);
-        pass.set_bind_group(1, &draw_params_bind_group, &[]);
+        pass.set_bind_group(1, &draw_params_bind_group, &[0]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.draw(0..vertices.len() as u32, 0..1);
     }
@@ -1204,9 +1206,10 @@ impl TilePipeline {
                 shader_location: 2,
             },
         ];
+        let layouts = ExplicitLayouts::new(device, 1);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("tile.wgsl pipeline"),
-            layout: None,
+            layout: Some(&layouts.pipeline),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
@@ -1229,9 +1232,9 @@ impl TilePipeline {
             multiview_mask: None,
             cache: None,
         });
-        let frame_uniforms_layout = pipeline.get_bind_group_layout(0);
-        let draw_params_layout = pipeline.get_bind_group_layout(1);
-        let texture_layout = pipeline.get_bind_group_layout(2);
+        let frame_uniforms_layout = layouts.frame;
+        let draw_params_layout = layouts.params;
+        let texture_layout = layouts.textures.expect("texture pipeline has a texture layout");
         Self {
             pipeline,
             frame_uniforms_layout,
@@ -1355,7 +1358,7 @@ impl TilePipeline {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &frame_uniforms_bind_group, &[]);
-        pass.set_bind_group(1, &draw_params_bind_group, &[]);
+        pass.set_bind_group(1, &draw_params_bind_group, &[0]);
         pass.set_bind_group(2, &texture_bind_group, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.draw(0..vertices.len() as u32, 0..1);
@@ -1527,9 +1530,10 @@ impl GouraudPipeline {
                 shader_location: 4,
             },
         ];
+        let layouts = ExplicitLayouts::new(device, 1);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("gouraud.wgsl pipeline"),
-            layout: None,
+            layout: Some(&layouts.pipeline),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
@@ -1552,9 +1556,9 @@ impl GouraudPipeline {
             multiview_mask: None,
             cache: None,
         });
-        let frame_uniforms_layout = pipeline.get_bind_group_layout(0);
-        let draw_params_layout = pipeline.get_bind_group_layout(1);
-        let texture_layout = pipeline.get_bind_group_layout(2);
+        let frame_uniforms_layout = layouts.frame;
+        let draw_params_layout = layouts.params;
+        let texture_layout = layouts.textures.expect("texture pipeline has a texture layout");
         Self {
             pipeline,
             frame_uniforms_layout,
@@ -1679,7 +1683,7 @@ impl GouraudPipeline {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &frame_uniforms_bind_group, &[]);
-        pass.set_bind_group(1, &draw_params_bind_group, &[]);
+        pass.set_bind_group(1, &draw_params_bind_group, &[0]);
         pass.set_bind_group(2, &texture_bind_group, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.draw(0..vertices.len() as u32, 0..1);
@@ -1839,9 +1843,10 @@ impl ComplexPipeline {
                 shader_location: 1,
             },
         ];
+        let layouts = ExplicitLayouts::new(device, 3);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("complex.wgsl pipeline"),
-            layout: None,
+            layout: Some(&layouts.pipeline),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
@@ -1864,9 +1869,9 @@ impl ComplexPipeline {
             multiview_mask: None,
             cache: None,
         });
-        let frame_uniforms_layout = pipeline.get_bind_group_layout(0);
-        let draw_params_layout = pipeline.get_bind_group_layout(1);
-        let texture_layout = pipeline.get_bind_group_layout(2);
+        let frame_uniforms_layout = layouts.frame;
+        let draw_params_layout = layouts.params;
+        let texture_layout = layouts.textures.expect("texture pipeline has a texture layout");
         Self {
             pipeline,
             frame_uniforms_layout,
@@ -2013,7 +2018,7 @@ impl ComplexPipeline {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &frame_uniforms_bind_group, &[]);
-        pass.set_bind_group(1, &draw_params_bind_group, &[]);
+        pass.set_bind_group(1, &draw_params_bind_group, &[0]);
         pass.set_bind_group(2, &texture_bind_group, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.draw(0..vertices.len() as u32, 0..1);
@@ -2057,6 +2062,132 @@ struct ArenaDraw<'a> {
     params_offset: u64,
     params_binding: u64,
 }
+
+/// Texture bind groups kept across frames. A bind group depends only on its layout and the
+/// texture views and samplers it binds, and wgpu compares those by identity, so the same
+/// combination can reuse its bind group frame after frame instead of rebuilding it on every
+/// submit (scenes full of small textured objects built hundreds per frame). The key holds
+/// clones of the resources; entries unused for `TEXTURE_BIND_TTL` frames are dropped so freed
+/// textures are not kept alive for long.
+#[derive(Default)]
+pub struct TextureBindCache {
+    entries: std::collections::HashMap<TextureBindKey, (wgpu::BindGroup, u64)>,
+    frame: u64,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct TextureBindKey {
+    layout: wgpu::BindGroupLayout,
+    resources: Vec<(wgpu::TextureView, wgpu::Sampler)>,
+}
+
+const TEXTURE_BIND_TTL: u64 = 240;
+
+impl TextureBindCache {
+    fn get_or_create(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        textures: &[(&wgpu::TextureView, &wgpu::Sampler)],
+        label: &'static str,
+    ) -> wgpu::BindGroup {
+        let key = TextureBindKey {
+            layout: layout.clone(),
+            resources: textures.iter().map(|(view, sampler)| ((*view).clone(), (*sampler).clone())).collect(),
+        };
+        let frame = self.frame;
+        let entry = self.entries.entry(key).or_insert_with(|| {
+            let entries: Vec<wgpu::BindGroupEntry<'_>> = textures
+                .iter()
+                .enumerate()
+                .flat_map(|(i, (view, sampler))| {
+                    [
+                        wgpu::BindGroupEntry { binding: 2 * i as u32, resource: wgpu::BindingResource::TextureView(view) },
+                        wgpu::BindGroupEntry { binding: 2 * i as u32 + 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                    ]
+                })
+                .collect();
+            (device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries }), frame)
+        });
+        entry.1 = frame;
+        entry.0.clone()
+    }
+
+    /// Advances the frame clock and every few frames drops entries that went unused.
+    pub fn end_frame(&mut self) {
+        self.frame += 1;
+        if self.frame % 30 == 0 {
+            let now = self.frame;
+            self.entries.retain(|_, (_, last)| now - *last < TEXTURE_BIND_TTL);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+
+/// Explicit bind group layouts shared by the line/point/tile/gouraud/complex pipelines:
+/// group 0 frame uniforms, group 1 draw parameters with a **dynamic offset** (one bind group per
+/// window size serves every batch of a submit instead of one bind group per batch), group 2
+/// `texture_pairs` texture + sampler pairs. Matches what `layout: None` derived from the shaders.
+pub(crate) struct ExplicitLayouts {
+    pub pipeline: wgpu::PipelineLayout,
+    pub frame: wgpu::BindGroupLayout,
+    pub params: wgpu::BindGroupLayout,
+    pub textures: Option<wgpu::BindGroupLayout>,
+}
+
+impl ExplicitLayouts {
+    pub(crate) fn new(device: &wgpu::Device, texture_pairs: u32) -> Self {
+        let stages = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        let uniform = |dynamic: bool| wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: stages,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: dynamic, min_binding_size: None },
+            count: None,
+        };
+        let frame = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("draw.rs frame uniforms layout"), entries: &[uniform(false)] });
+        let params = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("draw.rs draw params layout (dynamic)"), entries: &[uniform(true)] });
+        let textures = (texture_pairs > 0).then(|| {
+            let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..texture_pairs)
+                .flat_map(|i| {
+                    [
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2 * i,
+                            visibility: stages,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2 * i + 1,
+                            visibility: stages,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ]
+                })
+                .collect();
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("draw.rs texture layout"), entries: &entries })
+        });
+        let mut groups: Vec<Option<&wgpu::BindGroupLayout>> = vec![Some(&frame), Some(&params)];
+        if let Some(textures) = &textures {
+            groups.push(Some(textures));
+        }
+        let pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("draw.rs explicit pipeline layout"),
+            bind_group_layouts: &groups,
+            immediate_size: 0,
+        });
+        Self { pipeline, frame, params, textures }
+    }
+}
+
 
 /// Collects a flush's draws and replays them in order inside ONE render pass,
 /// with vertices and draw parameters packed into two buffers created per flush.
@@ -2186,6 +2317,19 @@ impl<'a> DrawArena<'a> {
         target: &wgpu::TextureView,
         depth_target: &wgpu::TextureView,
     ) {
+        self.submit_cached(device, queue, encoder, target, depth_target, &mut TextureBindCache::default());
+    }
+
+    /// `submit` with texture bind groups reused across frames through `cache`.
+    pub fn submit_cached(
+        self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        depth_target: &wgpu::TextureView,
+        cache: &mut TextureBindCache,
+    ) {
         if self.draws.is_empty() {
             return;
         }
@@ -2232,39 +2376,57 @@ impl<'a> DrawArena<'a> {
             }
         }
 
+        // Frame-uniform and texture bind groups depend only on (layout, resources), which repeat
+        // across most draws of a batch: build each distinct one once. Only the draw-params group
+        // (its own buffer window) is per draw. Keys are the addresses of the borrowed resources,
+        // all alive for the whole submit.
+        fn key<T>(value: &T) -> usize { std::ptr::from_ref(value) as usize }
         struct Binds {
-            frame: wgpu::BindGroup,
-            params: wgpu::BindGroup,
-            texture: Option<wgpu::BindGroup>,
+            frame: usize,
+            params: usize,
+            texture: Option<usize>,
         }
-        let make = |layout_frame: &wgpu::BindGroupLayout, layout_params: &wgpu::BindGroupLayout, draw: &ArenaDraw<'_>| {
-            let frame = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("draw.rs arena frame uniforms bind group"),
-                layout: layout_frame,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: draw.frame_uniforms.as_entire_binding() }],
+        let mut params_groups: Vec<wgpu::BindGroup> = Vec::new();
+        let mut params_index: std::collections::HashMap<(usize, u64), usize> = std::collections::HashMap::new();
+        let mut frame_groups: Vec<wgpu::BindGroup> = Vec::new();
+        let mut frame_index: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+        let mut texture_groups: Vec<wgpu::BindGroup> = Vec::new();
+        let mut texture_index: std::collections::HashMap<(usize, [usize; 6]), usize> = std::collections::HashMap::new();
+        let mut make = |layout_frame: &wgpu::BindGroupLayout, layout_params: &wgpu::BindGroupLayout, draw: &ArenaDraw<'_>| {
+            let frame = *frame_index.entry((key(layout_frame), key(draw.frame_uniforms))).or_insert_with(|| {
+                frame_groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("draw.rs arena frame uniforms bind group"),
+                    layout: layout_frame,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: draw.frame_uniforms.as_entire_binding() }],
+                }));
+                frame_groups.len() - 1
             });
-            let params = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("draw.rs arena draw params bind group"),
-                layout: layout_params,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: params_buffer,
-                        offset: draw.params_offset,
-                        size: std::num::NonZeroU64::new(draw.params_binding),
-                    }),
-                }],
+            let params = *params_index.entry((key(layout_params), draw.params_binding)).or_insert_with(|| {
+                params_groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("draw.rs arena draw params bind group"),
+                    layout: layout_params,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: params_buffer,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(draw.params_binding),
+                        }),
+                    }],
+                }));
+                params_groups.len() - 1
             });
             (frame, params)
         };
-        let single = |layout: &wgpu::BindGroupLayout, view: &wgpu::TextureView, sampler: &wgpu::Sampler| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("draw.rs arena texture bind group"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-                ],
+        let mut texture = |layout: &wgpu::BindGroupLayout, textures: &[(&wgpu::TextureView, &wgpu::Sampler)], label: &'static str| {
+            let mut ids = [0usize; 6];
+            for (i, (view, sampler)) in textures.iter().enumerate() {
+                ids[2 * i] = key(*view);
+                ids[2 * i + 1] = key(*sampler);
+            }
+            *texture_index.entry((key(layout), ids)).or_insert_with(|| {
+                texture_groups.push(cache.get_or_create(device, layout, textures, label));
+                texture_groups.len() - 1
             })
         };
         let binds: Vec<Binds> = self
@@ -2281,30 +2443,20 @@ impl<'a> DrawArena<'a> {
                 }
                 ArenaKind::Tile(p, view, sampler) => {
                     let (frame, params) = make(&p.frame_uniforms_layout, &p.draw_params_layout, draw);
-                    Binds { frame, params, texture: Some(single(&p.texture_layout, view, sampler)) }
+                    Binds { frame, params, texture: Some(texture(&p.texture_layout, &[(*view, *sampler)], "draw.rs arena texture bind group")) }
                 }
                 ArenaKind::Gouraud(p, view, sampler) => {
                     let (frame, params) = make(&p.frame_uniforms_layout, &p.draw_params_layout, draw);
-                    Binds { frame, params, texture: Some(single(&p.texture_layout, view, sampler)) }
+                    Binds { frame, params, texture: Some(texture(&p.texture_layout, &[(*view, *sampler)], "draw.rs arena texture bind group")) }
                 }
                 ArenaKind::Complex(p, t) => {
                     let (frame, params) = make(&p.frame_uniforms_layout, &p.draw_params_layout, draw);
-                    let texture = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("draw.rs arena complex texture bind group"),
-                        layout: &p.texture_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(t[0].0) },
-                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(t[0].1) },
-                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t[1].0) },
-                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(t[1].1) },
-                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(t[2].0) },
-                            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(t[2].1) },
-                        ],
-                    });
-                    Binds { frame, params, texture: Some(texture) }
+                    Binds { frame, params, texture: Some(texture(&p.texture_layout, t, "draw.rs arena complex texture bind group")) }
                 }
             })
             .collect();
+        drop(make);
+        drop(texture);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("draw.rs batched render pass"),
@@ -2321,6 +2473,7 @@ impl<'a> DrawArena<'a> {
             }),
             ..Default::default()
         });
+        let (mut last_pipeline, mut last_frame, mut last_texture) = (None::<usize>, None::<usize>, None::<usize>);
         for (draw, binds) in self.draws.iter().zip(&binds) {
             let pipeline = match &draw.kind {
                 ArenaKind::Line(p) => &p.pipeline,
@@ -2329,11 +2482,25 @@ impl<'a> DrawArena<'a> {
                 ArenaKind::Gouraud(p, ..) => &p.pipeline,
                 ArenaKind::Complex(p, ..) => &p.pipeline,
             };
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &binds.frame, &[]);
-            pass.set_bind_group(1, &binds.params, &[]);
-            if let Some(texture) = &binds.texture {
-                pass.set_bind_group(2, texture, &[]);
+            // Redundant state changes still cost a command each; skip them.
+            if last_pipeline != Some(key(pipeline)) {
+                pass.set_pipeline(pipeline);
+                last_pipeline = Some(key(pipeline));
+                // A new pipeline may use another layout: rebind everything.
+                last_frame = None;
+                last_texture = None;
+            }
+            if last_frame != Some(binds.frame) {
+                pass.set_bind_group(0, &frame_groups[binds.frame], &[]);
+                last_frame = Some(binds.frame);
+            }
+            let offset = u32::try_from(draw.params_offset).expect("draw params offset fits a dynamic offset");
+            pass.set_bind_group(1, &params_groups[binds.params], &[offset]);
+            if let Some(texture) = binds.texture
+                && last_texture != Some(texture)
+            {
+                pass.set_bind_group(2, &texture_groups[texture], &[]);
+                last_texture = Some(texture);
             }
             pass.set_vertex_buffer(0, vertex_buffer.slice(draw.vertex_offset..draw.vertex_offset + draw.vertex_bytes));
             pass.draw(0..draw.vertex_count, 0..1);

@@ -526,6 +526,7 @@ impl<'access, 'borrow, 'output> ExecOps for CoreExecOps<'access, 'borrow, 'outpu
                 self.access.emit_log(category, &message.chars().map(u32::from).collect::<Vec<_>>())?;
                 let mut load_url = [0u32; 32];
                 if unsafe { crate::game_save::format_load_game_url(slot, load_url.as_mut_ptr(), load_url.len() as i32) } {
+                    crate::music_resume::arm(self.access, game);
                     unsafe { server_travel_event(self.access, level, load_url.as_ptr(), 0)?; }
                 }
                 Ok(ExecStep::Return(true))

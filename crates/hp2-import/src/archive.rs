@@ -110,7 +110,7 @@ mod ffi {
 
     #[cfg(target_os = "macos")]
     pub type LaModeT = u16;
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     pub type LaModeT = u32;
 
     pub const ARCHIVE_OK: c_int = 0;

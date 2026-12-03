@@ -577,6 +577,11 @@ impl PurgeOps for DirectGc<'_, '_> {
         unsafe { self.access.free_slot(index) }
     }
 
+    fn finalize_object(&self, index: i32, _object: *mut c_void) -> RuntimeResult<()> {
+        // SAFETY: the destroy pass completed and no doomed allocation has been freed yet.
+        unsafe { self.access.finalize_slot(index) }
+    }
+
     fn name_len(&self) -> RuntimeResult<i32> {
         Ok(self.access.name_count())
     }

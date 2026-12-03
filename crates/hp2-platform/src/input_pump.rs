@@ -150,6 +150,7 @@ mod input_trace {
                             window_data1: numbers[10] as i32,
                             window_data2: numbers[11] as i32,
                             window_flags: numbers[12] as u32,
+                            ..Default::default()
                         };
                         entries.push(TraceEntry { time, relative: None, event: Some(event) });
                     }
@@ -276,6 +277,11 @@ pub mod sdl_event {
     pub const MOUSEBUTTONDOWN: u32 = 0x401;
     pub const MOUSEBUTTONUP: u32 = 0x402;
     pub const MOUSEWHEEL: u32 = 0x403;
+    pub const FINGERDOWN: u32 = 0x700;
+    pub const FINGERUP: u32 = 0x701;
+    pub const FINGERMOTION: u32 = 0x702;
+    /// `SDL_TOUCH_MOUSEID`: `which` of mouse events SDL synthesizes from touches.
+    pub const TOUCH_MOUSE_ID: u32 = u32::MAX;
     pub const JOYAXISMOTION: u32 = 0x600;
     pub const JOYHATMOTION: u32 = 0x602;
     pub const JOYBUTTONDOWN: u32 = 0x603;
@@ -346,6 +352,14 @@ pub struct SdlEvent {
     pub window_data1: i32,
     pub window_data2: i32,
     pub window_flags: u32,
+    /// `tfinger` fields for `FINGERDOWN`/`UP`/`MOTION` (normalized 0..1).
+    pub finger_id: i64,
+    pub finger_x: f32,
+    pub finger_y: f32,
+    pub finger_dx: f32,
+    pub finger_dy: f32,
+    /// The mouse event was synthesized from a touch (`which == SDL_TOUCH_MOUSEID`).
+    pub touch_mouse: bool,
 }
 
 #[cfg(feature = "sdl")]
@@ -518,6 +532,21 @@ pub mod ffi {
         pub timestamp: u32,
         pub which: i32,
     }
+    /// `SDL_TouchFingerEvent` (`SDL_events.h`).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SdlTouchFingerEvent {
+        pub kind: u32,
+        pub timestamp: u32,
+        pub touch_id: i64,
+        pub finger_id: i64,
+        pub x: f32,
+        pub y: f32,
+        pub dx: f32,
+        pub dy: f32,
+        pub pressure: f32,
+        pub window_id: u32,
+    }
     /// `SDL_WindowEvent` (`SDL_events.h:208-219`).
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -551,6 +580,7 @@ pub mod ffi {
         pub cbutton: SdlControllerButtonEvent,
         pub cdevice: SdlControllerDeviceEvent,
         pub window: SdlWindowEvent,
+        pub tfinger: SdlTouchFingerEvent,
         pub padding: [u8; 56],
         // SDL's omitted user/drop events contain pointers and align the union.
         pub pointer_alignment: *mut std::ffi::c_void,
@@ -583,6 +613,17 @@ pub unsafe fn poll_and_flatten(window: *mut std::ffi::c_void) -> Option<SdlEvent
     }
     // SAFETY: `kind` is the union's first field, valid for every variant.
     let kind = unsafe { raw.kind };
+    static EVENT_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *EVENT_DEBUG.get_or_init(|| std::env::var_os("HP2_EVENT_DEBUG").is_some()) {
+        // SAFETY: the key/window variants are only read for their own kinds.
+        let detail = unsafe {
+            match kind {
+                sdl_event::KEYDOWN | sdl_event::KEYUP => raw.key.keysym.sym as i64,
+                _ => -1,
+            }
+        };
+        eprintln!("HP2_EVENT kind={kind:#x} detail={detail}");
+    }
     let mut out = SdlEvent {
         kind,
         ..Default::default()
@@ -591,14 +632,34 @@ pub unsafe fn poll_and_flatten(window: *mut std::ffi::c_void) -> Option<SdlEvent
     // `kind`; each arm below reads only that variant.
     unsafe {
         match kind {
-            sdl_event::KEYDOWN | sdl_event::KEYUP => out.key_sym = raw.key.keysym.sym,
+            sdl_event::KEYDOWN | sdl_event::KEYUP => {
+                out.key_sym = raw.key.keysym.sym;
+                // Android's Back button (SDLK_AC_BACK) acts as Escape.
+                #[cfg(target_os = "android")]
+                if out.key_sym == 0x4000_010E {
+                    out.key_sym = 0x1B;
+                }
+            }
             sdl_event::TEXTINPUT => out.text = raw.text.text,
             sdl_event::MOUSEMOTION => {
                 out.motion_x = raw.motion.x;
                 out.motion_y = raw.motion.y;
                 out.motion_state = raw.motion.state;
+                out.touch_mouse = raw.motion.which == sdl_event::TOUCH_MOUSE_ID;
             }
-            sdl_event::MOUSEBUTTONDOWN | sdl_event::MOUSEBUTTONUP => out.button = raw.button.button,
+            sdl_event::MOUSEBUTTONDOWN | sdl_event::MOUSEBUTTONUP => {
+                out.button = raw.button.button;
+                out.motion_x = raw.button.x;
+                out.motion_y = raw.button.y;
+                out.touch_mouse = raw.button.which == sdl_event::TOUCH_MOUSE_ID;
+            }
+            sdl_event::FINGERDOWN | sdl_event::FINGERUP | sdl_event::FINGERMOTION => {
+                out.finger_id = raw.tfinger.finger_id;
+                out.finger_x = raw.tfinger.x;
+                out.finger_y = raw.tfinger.y;
+                out.finger_dx = raw.tfinger.dx;
+                out.finger_dy = raw.tfinger.dy;
+            }
             sdl_event::MOUSEWHEEL => out.wheel_y = raw.wheel.y,
             sdl_event::JOYAXISMOTION => {
                 out.joy_axis = raw.jaxis.axis;
@@ -740,6 +801,15 @@ fn push_normalized(out: &mut ActionList, event: HP2InputEvent) {
     }
 }
 
+/// Last controller menu pointer position as window fractions.
+static MENU_POINTER_FRACTION: std::sync::Mutex<Option<(f32, f32)>> = std::sync::Mutex::new(None);
+
+/// Where the controller-driven menu pointer is, as fractions of the window (centre until the
+/// pad first moves it), for the engine to draw a cursor.
+pub fn menu_pointer_fraction() -> (f32, f32) {
+    MENU_POINTER_FRACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or((0.5, 0.5))
+}
+
 #[derive(Default)]
 struct MenuPointer {
     position: Option<(f32, f32)>,
@@ -762,6 +832,7 @@ impl MenuPointer {
         let (x, y) = self.position.get_or_insert((w * 0.5, h * 0.5));
         *x = x.clamp(0.0, (w - 1.0).max(0.0));
         *y = y.clamp(0.0, (h - 1.0).max(0.0));
+        *MENU_POINTER_FRACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((*x / w, *y / h));
         let virtual_left = self.held.iter().any(|key| *key == Some(ik::LEFT_MOUSE));
         Action::EngineMousePosition {
             buttons: self.mouse_buttons | u32::from(virtual_left),
@@ -1253,6 +1324,10 @@ pub unsafe fn update_input_with<B: UpdateInputBackend>(
     }
     if !verification && backend.mouse_is_grabbed()? && !backend.window()?.is_null() {
         let (dx, dy) = crate::mouse_state::get_relative_mouse_state();
+        // With the on-screen controls SDL still turns every finger into mouse motion; that delta
+        // (walking with the stick, aiming with the thumb) must not also turn the camera. The state
+        // is read above only to clear it. Looking is done by `touch_controls`.
+        let (dx, dy) = if crate::touch_controls::enabled() { (0, 0) } else { (dx, dy) };
         if input_trace::recording() {
             if let Some(now) = input_trace::gameplay_time(backend.game_time()?) {
                 input_trace::record_relative(now, dx, dy);
@@ -1262,6 +1337,52 @@ pub unsafe fn update_input_with<B: UpdateInputBackend>(
         let actions = relative_mouse(&context, dx, dy);
         execute_actions(backend, &actions)?;
     }
+    let touch = !verification && crate::touch_controls::enabled();
+    let mut window_size = (0.0f32, 0.0f32);
+    if touch {
+        let window = backend.window()?;
+        if !window.is_null() {
+            // SAFETY: non-null window owned by the backend for this call.
+            let (w, h) = unsafe { crate::window_lifecycle::get_window_size(window.cast()) };
+            crate::touch_controls::set_aspect(w, h);
+            window_size = (w as f32, h as f32);
+            // The viewport follows the window (phone rotation, insets), so the HUD,
+            // the touch overlay and SDL's touch coordinates all share one rectangle.
+            let context = backend.context()?;
+            if w > 0 && h > 0 && (w != context.size_x || h != context.size_y) {
+                backend.execute_action(Action::ResizeViewport { width: w, height: h })?;
+            }
+        }
+        if (game_controller::menu_mode() || crate::overlay_input::capturing()) && crate::touch_controls::busy() {
+            let context = backend.context()?;
+            execute_touch(backend, &context, &crate::touch_controls::release_all())?;
+        }
+        let mut scene = crate::touch_controls::sync_scene();
+        scene.extend(crate::touch_controls::tick());
+        if !scene.is_empty() {
+            let context = backend.context()?;
+            execute_touch(backend, &context, &scene)?;
+        }
+    }
+    if touch && crate::touch_controls::busy() {
+        if let Some(live) = crate::touch_controls::live_finger_ids() {
+            let context = backend.context()?;
+            execute_touch(backend, &context, &crate::touch_controls::reconcile(&live))?;
+        }
+    }
+    // An engine-drawn menu (start menu) owns pointer and keyboard input while it captures.
+    let capture_window = if !verification && crate::overlay_input::capturing() {
+        let window = backend.window()?;
+        if window.is_null() {
+            (0.0f32, 0.0f32)
+        } else {
+            // SAFETY: non-null window owned by the backend for this call.
+            let (w, h) = unsafe { crate::window_lifecycle::get_window_size(window.cast()) };
+            (w as f32, h as f32)
+        }
+    } else {
+        (0.0, 0.0)
+    };
     loop {
         let window = backend.window()?;
         // SAFETY: the backend contract guarantees the returned non-null SDL
@@ -1269,6 +1390,64 @@ pub unsafe fn update_input_with<B: UpdateInputBackend>(
         let Some(event) = (unsafe { poll_and_flatten(window) }) else {
             break;
         };
+        match event.kind {
+            sdl_event::FINGERDOWN => game_controller::set_in_use(false),
+            sdl_event::CONTROLLERBUTTONDOWN => game_controller::set_in_use(true),
+            _ => {}
+        }
+        if !verification && crate::overlay_input::capturing() && crate::overlay_input::swallows(&event) {
+            if event.kind == sdl_event::CONTROLLERAXISMOTION {
+                game_controller::record_axis(event.joy_axis as i32, event.joy_axis_value);
+            }
+            if let Some(captured) = crate::overlay_input::translate(&event, capture_window) {
+                crate::overlay_input::push(captured);
+            }
+            continue;
+        }
+        if touch {
+            let menu = game_controller::menu_mode();
+            match event.kind {
+                sdl_event::FINGERDOWN | sdl_event::FINGERUP | sdl_event::FINGERMOTION => {
+                    // Menus use SDL's touch-to-mouse events; gameplay uses the controls.
+                    // A finger lifted after a menu opened still has to let go.
+                    if !menu || event.kind == sdl_event::FINGERUP {
+                        let outs = crate::touch_controls::finger(
+                            event.kind, event.finger_id, event.finger_x, event.finger_y,
+                            event.finger_dx, event.finger_dy, window_size,
+                        );
+                        let context = backend.context()?;
+                        execute_touch(backend, &context, &outs)?;
+                    }
+                    continue;
+                }
+                sdl_event::MOUSEMOTION | sdl_event::MOUSEBUTTONDOWN | sdl_event::MOUSEBUTTONUP
+                    if event.touch_mouse =>
+                {
+                    if !menu {
+                        continue;
+                    }
+                    match event.kind {
+                        sdl_event::MOUSEBUTTONDOWN => {
+                            // Hover now, click a few frames later (see `MenuTap`).
+                            let context = backend.context()?;
+                            backend.execute_action(Action::EngineMousePosition {
+                                buttons: 0,
+                                x: event.motion_x as f32 * context.mouse_scale_x,
+                                y: event.motion_y as f32 * context.mouse_scale_y,
+                            })?;
+                            MENU_TAP.lock().expect("menu tap lock poisoned").press();
+                            continue;
+                        }
+                        sdl_event::MOUSEBUTTONUP => {
+                            MENU_TAP.lock().expect("menu tap lock poisoned").release();
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
         if !verification
             && matches!(
                 event.kind,
@@ -1307,6 +1486,40 @@ pub unsafe fn update_input_with<B: UpdateInputBackend>(
         };
         execute_actions(backend, &actions)?;
     }
+    let pad_direct = !verification && game_controller::direct() && game_controller::active();
+    if pad_direct {
+        let context = backend.context()?;
+        for (key, action, delta) in game_controller::walk_events(game_controller::menu_mode(), context.joystick_dead_zone) {
+            backend.cause_input(key, action, delta)?;
+        }
+        let dt = {
+            let mut last = PAD_LOOK_STEP.lock().expect("pad look lock poisoned");
+            let now = std::time::Instant::now();
+            last.replace(now).map_or(0.0, |prev| now.duration_since(prev).as_secs_f32().min(0.1))
+        };
+        let (dx, dy) = game_controller::look_step(
+            dt,
+            context.size_y as f32,
+            context.joystick_dead_zone,
+            input_options::gamepad_look_sensitivity(),
+        );
+        if dx != 0.0 || dy != 0.0 {
+            execute_touch(backend, &context, &[crate::touch_controls::Out::Look { dx, dy }])?;
+        }
+    }
+    if touch || pad_direct {
+        if game_controller::menu_mode() {
+            *TOUCH_LOOK.lock().expect("touch look lock poisoned") = (0.0, 0.0);
+        } else {
+            flush_touch_look(backend)?;
+        }
+    }
+    if touch {
+        let due = MENU_TAP.lock().expect("menu tap lock poisoned").frame();
+        if let Some((key, action)) = due {
+            backend.cause_input(key, action, 0.0)?;
+        }
+    }
     if !verification {
         let context = backend.context()?;
         let action = {
@@ -1321,6 +1534,55 @@ pub unsafe fn update_input_with<B: UpdateInputBackend>(
         };
         if let Some(action) = action {
             backend.execute_action(action)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sdl")]
+static MENU_TAP: LazyLock<std::sync::Mutex<crate::touch_controls::MenuTap>> =
+    LazyLock::new(|| std::sync::Mutex::new(crate::touch_controls::MenuTap::default()));
+
+/// When the previous pump frame stepped the right-stick look.
+#[cfg(feature = "sdl")]
+static PAD_LOOK_STEP: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Look delta gathered from touch drags since the last pump frame (mouse-axis units).
+#[cfg(feature = "sdl")]
+static TOUCH_LOOK: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((0.0, 0.0));
+
+/// Sends the gathered look as the frame's mouse-axis value. Always sent, also when zero: a mouse that
+/// is not grabbed gets no per-frame reset from the pump, and the last non-zero axis would keep
+/// turning the camera by itself.
+#[cfg(feature = "sdl")]
+fn flush_touch_look<B: UpdateInputBackend>(backend: &mut B) -> Result<(), B::Error> {
+    let (x, y) = std::mem::take(&mut *TOUCH_LOOK.lock().expect("touch look lock poisoned"));
+    if (x != 0.0 || y != 0.0) && std::env::var_os("HP2_INPUT_TRACE").is_some() {
+        eprintln!("HP2_INPUT pump look axis x={x} y={y} sens=({}, {})", input_options::mouse_sensitivity_x(), input_options::mouse_sensitivity_y());
+    }
+    backend.cause_input(ik::MOUSE_X, ist::AXIS, x)?;
+    backend.cause_input(ik::MOUSE_Y, ist::AXIS, y)
+}
+
+/// Executes on-screen control output like the matching mouse/joystick events.
+#[cfg(feature = "sdl")]
+fn execute_touch<B: UpdateInputBackend>(
+    backend: &mut B,
+    context: &Context,
+    outs: &[crate::touch_controls::Out],
+) -> Result<(), B::Error> {
+    use crate::touch_controls::Out;
+    for out in outs {
+        match *out {
+            Out::Key { key, action } => backend.cause_input(key, action, 0.0)?,
+            Out::Look { dx, dy } => {
+                // Axis values persist in the engine until the next axis event, so looks are summed
+                // here and sent once per pump frame (zero included) by `flush_touch_look`.
+                let (sx, sy) = (input_options::mouse_sensitivity_x(), input_options::mouse_sensitivity_y());
+                let mut acc = TOUCH_LOOK.lock().expect("touch look lock poisoned");
+                acc.0 += dx * context.mouse_scale_x * sx;
+                acc.1 += -dy * context.mouse_scale_y * sy;
+            }
         }
     }
     Ok(())

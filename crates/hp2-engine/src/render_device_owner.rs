@@ -163,7 +163,8 @@ const WGPU_DEFAULTS: &[StartupDefault] = &[
     StartupDefault::SetFloat { field: "GammaMultiplierUED", value: 1.75 },
     StartupDefault::SetByte { field: "UseVSync", value: if cfg!(target_os = "macos") { 0 } else { 2 } },
     StartupDefault::SetFloat { field: "RenderScale", value: 1.0 },
-    StartupDefault::SetBool { field: "UseAA", value: true },
+    // 4x MSAA renders the 3D world black on Adreno (see Docs on the Android port) and is costly on mobile.
+    StartupDefault::SetBool { field: "UseAA", value: !cfg!(target_os = "android") },
     StartupDefault::SetInt { field: "NumAASamples", value: 4 },
     StartupDefault::SetFloat { field: "MaxAnisotropy", value: 16.0 },
     StartupDefault::SetBool { field: "UseSRGBTextures", value: false },
@@ -236,6 +237,12 @@ struct RenderResources {
     text: TextResources,
     #[cfg(all(feature = "sdl", target_os = "macos"))]
     metal_view: Option<OwnedMetalView>,
+    /// Native window the surface was built on (Android surface recreation).
+    #[cfg(all(feature = "sdl", target_os = "android"))]
+    surface_window_key: usize,
+    /// Last `lock_frame` outcome; a lost surface is rebuilt on the next Lock.
+    #[cfg(all(feature = "sdl", target_os = "android"))]
+    last_frame_outcome: Option<hp2_wgpu::FrameOutcome>,
 }
 
 #[cfg(not(feature = "renderer-wgpu"))]
@@ -496,6 +503,10 @@ impl RenderResources {
             persisted_graphics_loaded: false,
             created: None,
             text: TextResources::default(),
+            #[cfg(all(feature = "sdl", target_os = "android"))]
+            surface_window_key: 0,
+            #[cfg(all(feature = "sdl", target_os = "android"))]
+            last_frame_outcome: None,
             #[cfg(all(feature = "sdl", target_os = "macos"))]
             metal_view: None,
         }
@@ -1179,11 +1190,38 @@ indices: *mut u16, num_indices: i32, poly_flags: u32, _span: *mut c_void,) -> Ru
 /// # Safety
 /// `frame` and `info` must be valid native objects for this call.
 #[allow(clippy::too_many_arguments)]
+thread_local! {
+    /// Interface margin transform `[centre_x, centre_y, scale]` active while the gameplay HUD
+    /// draws (`with_ui_inset`); every 2D tile is shrunk towards the screen centre.
+    static UI_INSET: std::cell::Cell<Option<[f32; 3]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with every DrawTile shrunk by `inset` (`[centre_x, centre_y, scale]`), so the HUD
+/// keeps clear of rounded screen corners whatever origin its scripts use.
+pub(crate) fn with_ui_inset<R>(inset: Option<[f32; 3]>, f: impl FnOnce() -> R) -> R {
+    let previous = UI_INSET.with(|cell| cell.replace(inset));
+    let result = f();
+    UI_INSET.with(|cell| cell.set(previous));
+    result
+}
+
 pub(crate) unsafe fn draw_tile(access: CoreAccess<'_>, device: *mut URenderDevice, frame: *mut FSceneNode,
 info: *mut FTextureInfo, x: f32, y: f32, xl: f32, yl: f32,
 u: f32, v: f32, ul: f32, vl: f32, _span: *mut c_void, z: f32,
 color: FPlane, _fog: FPlane, poly_flags: u32,) -> RuntimeResult<()> {
     if device.is_null() || frame.is_null() || info.is_null() { return Err(RuntimeError::new("Invalid canonical DrawTile arguments")); }
+    let (mut x, mut y, mut xl, mut yl) = (x, y, xl, yl);
+    if let Some([cx, cy, scale]) = UI_INSET.with(|cell| cell.get()) {
+        let (fx, fy) = unsafe { ((*frame).fx, (*frame).fy) };
+        // Full-width or full-height tiles are screen overlays (fades, flashes): keep them whole.
+        let overlay = (x <= 1.0 && x + xl >= fx - 1.0) || (y <= 1.0 && y + yl >= fy - 1.0);
+        if !overlay {
+            x = cx + (x - cx) * scale;
+            y = cy + (y - cy) * scale;
+            xl *= scale;
+            yl *= scale;
+        }
+    }
     #[cfg(feature = "renderer-wgpu")]
     {
         let viewport = unsafe { ptr::addr_of!((*device).viewport).read_unaligned().cast::<USDLViewport>() };
@@ -1382,6 +1420,13 @@ fn fallback_apply<T: Copy + PartialEq>(requested: T, fallback: T, mut apply: imp
     }
 }
 
+/// 4x MSAA renders the 3D world black on Adreno (UI still draws) and is costly
+/// on mobile, so Android ignores the persisted setting until that is fixed.
+#[cfg(feature = "renderer-wgpu")]
+fn android_msaa_override(msaa: i32) -> i32 {
+    if cfg!(target_os = "android") { 0 } else { msaa }
+}
+
 #[cfg(feature = "renderer-wgpu")]
 fn graphics_bool(text: &str) -> Option<bool> {
     match text.trim().to_ascii_lowercase().as_str() {
@@ -1399,6 +1444,7 @@ fn parse_startup_graphics(default: StartupGraphics, aa: Option<&str>, samples: O
         if ![2, 4].contains(&value) { return Err(RuntimeError::new("Invalid persisted NumAASamples")); }
         value
     } else { 0 };
+    let msaa = android_msaa_override(msaa);
     let anisotropy = if let Some(value) = anisotropy {
         let value = value.trim().parse::<f64>().map_err(|_| RuntimeError::new("Invalid persisted MaxAnisotropy"))?;
         // Legacy Game.ini files can contain 2, even though the current live
@@ -1458,6 +1504,7 @@ fn tolerant_startup_graphics(default: StartupGraphics, aa: Option<&str>, samples
         }
         0
     };
+    let msaa = android_msaa_override(msaa);
     let anisotropy = match anisotropy {
         Some(text) => match text.trim().parse::<f32>() {
             Ok(value) if value.is_finite() => {
@@ -3171,6 +3218,15 @@ impl CorePolicy<'_> {
                 let mode = if masked { hp2_wgpu::texture::P8MaskMode::Masked } else { hp2_wgpu::texture::P8MaskMode::Unmasked };
                 hp2_wgpu::texture::p8_to_rgba8_bytes(bytes,palette,mode)
             }
+            // Light and fog maps (`TEXF_RGBA7`) reach the GPU with red and blue exchanged on Android: coloured
+            // night lighting (Whomping Willow) came out red instead of the original's blue, while neutral
+            // maps looked fine. Verified there against the original's look; desktop is unchecked, so the
+            // exchange is Android-only (`HP2_LIGHTMAP_RB=0` / `=1` forces it off / on for comparison).
+            hp2_wgpu::texture::TextureFormat::Rgba7 if lightmap_rb_exchange() => {
+                let mut v = bytes.to_vec();
+                for px in v.chunks_exact_mut(4) { px.swap(0, 2); }
+                v
+            }
             hp2_wgpu::texture::TextureFormat::Rgba7 | hp2_wgpu::texture::TextureFormat::Rgba8 => bytes.to_vec(),
             hp2_wgpu::texture::TextureFormat::Rgb8 => hp2_wgpu::texture::rgb8_to_rgba8(bytes),
             hp2_wgpu::texture::TextureFormat::Rgb16 => hp2_wgpu::texture::rgb16_to_rgba8(bytes),
@@ -3333,7 +3389,11 @@ impl CorePolicy<'_> {
             };
             let created = hp2_wgpu::create_device_sync(backend, Some(create_surface));
             let Some(created)=created else{return Ok(false);};
-            self.with_resources(|resources|{resources.created=Some(created);Ok(true)})
+            self.with_resources(|resources|{
+                #[cfg(target_os = "android")]
+                { resources.surface_window_key = handles.window_key(); resources.last_frame_outcome = None; }
+                resources.created=Some(created);Ok(true)
+            })
         }
         #[cfg(not(feature = "sdl"))]
         { Ok(false) }
@@ -3991,7 +4051,36 @@ impl CorePolicy<'_> {
             Ok(true)
         })
     }
+    /// Android replaces its `ANativeWindow` after the app returns from the
+    /// background; the old surface is lost for good. Rebuild it on the new
+    /// window (or after a Lost frame) before acquiring the next frame.
+    #[cfg(all(feature = "sdl", target_os = "android"))]
+    fn ensure_android_surface(&self) -> RuntimeResult<()> {
+        let Some(window) = self.window()? else { return Ok(()); };
+        let Some(handles) = (unsafe { hp2_wgpu::sdl_surface::window_handles(window.as_ptr()) }) else { return Ok(()); };
+        self.with_resources(|resources| {
+            let key = handles.window_key();
+            let lost = matches!(
+                resources.last_frame_outcome,
+                Some(hp2_wgpu::FrameOutcome::Lost | hp2_wgpu::FrameOutcome::NoDefaultConfig | hp2_wgpu::FrameOutcome::NoSurface)
+            );
+            if key == resources.surface_window_key && !lost { return Ok(()); }
+            let Some(created) = resources.created.as_mut() else { return Ok(()); };
+            let result = hp2_wgpu::replace_surface(created, &mut resources.loop_state, |instance| unsafe {
+                hp2_wgpu::sdl_surface::create_surface_from_handles(instance, handles)
+            });
+            resources.surface_window_key = key;
+            resources.last_frame_outcome = None;
+            match result {
+                Ok(()) => eprintln!("WgpuDrv: surface recreated for native window {key:#x}"),
+                Err(error) => eprintln!("WgpuDrv: WARNING: {error}"),
+            }
+            Ok(())
+        })
+    }
     fn lock_frame(&self, width: i64, height: i64) -> RuntimeResult<hp2_wgpu::FrameOutcome> {
+        #[cfg(all(feature = "sdl", target_os = "android"))]
+        self.ensure_android_surface()?;
         self.with_resources(|resources| {
             let Some(created) = resources.created.as_ref() else { return Err(RuntimeError::new("Canonical WGPU device is unavailable")); };
             let fullscreen = !self.viewport.is_null() && unsafe {
@@ -4025,6 +4114,8 @@ impl CorePolicy<'_> {
                 created, &mut resources.loop_state, width.max(1) as u32, height.max(1) as u32,
                 self.screen_clear, self.read_u8(unsafe { ptr::addr_of!((*self.device).use_v_sync) }),
             );
+            #[cfg(all(feature = "sdl", target_os = "android"))]
+            { resources.last_frame_outcome = Some(outcome); }
             // The first scene is created by Lock, not Init. Preflight before
             // any draws so the very first world uses the persisted setting.
             // A reset replaces RenderLoop, so this also reapplies it after a
@@ -4130,3 +4221,12 @@ mod render_host_contracts {
 
 #[cfg(all(test, feature = "renderer-wgpu"))]
 mod p8_upload_tests;
+
+fn lightmap_rb_exchange() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("HP2_LIGHTMAP_RB").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => cfg!(target_os = "android"),
+    })
+}

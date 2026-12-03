@@ -292,7 +292,22 @@ pub(crate) unsafe fn is_a_named(
     if object.is_null() {
         return Ok(false);
     }
-    let wanted = access.intern_str(short_name, hp2_core::name_owner::FindName::Find)?;
+    // Names are never removed once interned, so a found name index stays valid. Ticks ask for the
+    // same few class names per actor every frame; hashing the text each time showed up at ~2%.
+    thread_local! {
+        static NAMES: RefCell<std::collections::HashMap<String, i32>> = RefCell::new(std::collections::HashMap::new());
+    }
+    let cached = NAMES.with(|names| names.borrow().get(short_name).copied());
+    let wanted = match cached {
+        Some(index) => index,
+        None => {
+            let index = access.intern_str(short_name, hp2_core::name_owner::FindName::Find)?;
+            if index != 0 {
+                NAMES.with(|names| names.borrow_mut().insert(short_name.to_owned(), index));
+            }
+            index
+        }
+    };
     let wanted = wanted.to_ne_bytes();
     let mut class = unsafe { (*object.cast::<hp2_abi::engine::generated::UObject>()).class }
         .cast::<hp2_abi::engine::generated::UClass>();
@@ -680,6 +695,11 @@ unsafe extern "C" fn phys_bsp_surf_special(
     match context.run(|access| unsafe {
         if hit.is_null() {
             return Ok(false);
+        }
+        // Port-only level fix: an actor the level fixes mark as climbable counts as a
+        // `PF_SpecialPoly` surface (see `level_fixups`).
+        if crate::level_fixups::is_extra_mountable((*hit).actor) {
+            return Ok(true);
         }
         let primitive = (*hit).primitive;
         if primitive.is_null() || !is_a_named(access, primitive, "Model")? {
